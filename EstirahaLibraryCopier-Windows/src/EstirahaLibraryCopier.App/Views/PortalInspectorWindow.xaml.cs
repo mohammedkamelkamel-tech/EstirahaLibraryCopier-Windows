@@ -194,10 +194,9 @@ public partial class PortalInspectorWindow : Window
             var cookieHeader = string.Join("; ", cookies.Select(c => $"{c.Name}={c.Value}"));
             _profile.AuthMode = AuthMode.BrowserSessionCookies;
             _profile.RememberCredentials = true;
-            _mainViewModel.SaveProfileChanges(_profile, cookieHeader);
+            _mainViewModel.UpdateLivePortalCookies(_profile, cookieHeader);
 
-            WebStatusText.Text = "تم استيراد جلسة الدخول وتشفيرها محلياً عبر Windows DPAPI. يمكنك الآن تحديث مستكشف الملفات.";
-            await _mainViewModel.LoadAllCatalogAsync();
+            WebStatusText.Text = "تم استيراد جلسة الدخول وتشفيرها محلياً عبر Windows DPAPI.";
         }
         catch (Exception ex)
         {

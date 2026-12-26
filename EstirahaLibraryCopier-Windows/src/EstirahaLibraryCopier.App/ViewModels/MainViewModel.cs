@@ -10,16 +10,10 @@ using EstirahaLibraryCopier.Core.Downloads;
 using EstirahaLibraryCopier.Core.Models;
 using EstirahaLibraryCopier.Core.Storage;
 using EstirahaLibraryCopier.Core.Utilities;
+using EstirahaLibraryCopier.Core.WebView;
 using Microsoft.Win32;
 
 namespace EstirahaLibraryCopier.App.ViewModels;
-
-public enum CatalogFilterMode
-{
-    All = 0,
-    SeriesOnly = 1,
-    MoviesOnly = 2
-}
 
 public sealed record ConcurrencyOption(int Value, string Label)
 {
@@ -38,17 +32,25 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     private readonly ResumableDownloadManager _downloadManager;
     private readonly Dispatcher _dispatcher;
 
+    private readonly Dictionary<string, string> _liveSecretsByProfile = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, string> _currentPageUrlByProfile = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, string> _currentPageTitleByProfile = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, string> _currentEmbyParentIdByProfile = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, List<MediaItemViewModel>> _detectedItemsByProfile = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, (EstirahaProfile Profile, MediaItem Item)> _crossProfileSelections = new(StringComparer.OrdinalIgnoreCase);
+
     private AppSettings _settings;
     private EstirahaProfile _activeProfile;
     private bool _isBusy;
-    private string _busyMessage = "جاري تحميل البيانات من الاستراحة...";
-    private string _statusMessage = "جاهز — اختر استراحة وقم بتسجيل الدخول لعرض جميع المسلسلات والأفلام.";
-    private string _searchQuery = string.Empty;
+    private string _busyMessage = "جاري تجهيز ملفات التنزيل...";
+    private string _statusMessage = "تصفّح الاستراحة بحرية داخل المتصفح المدمج، وحدّد أي مسلسل أو مجلد بمربعات التحديد ثم اضغط تنزيل.";
+    private string _currentAddressBarUrl = string.Empty;
+    private string _activeSessionStatusText = "في انتظار تسجيل الدخول داخل المتصفح المدمج";
+    private bool _showInPageOverlay = true;
     private string _destinationDirectory = string.Empty;
     private string _freeSpaceText = string.Empty;
     private bool _createSubfoldersBySeries = true;
     private bool _skipExistingCompletedFiles = true;
-    private CatalogFilterMode _filterMode = CatalogFilterMode.All;
     private ConcurrencyOption _selectedConcurrency;
 
     private double _overallProgressPercentage;
@@ -57,11 +59,10 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     private string _overallBytesAndSpeedText = "—";
     private bool _hasDownloadTasks;
 
-    private readonly Stack<MediaItem?> _backStack = new();
-    private readonly List<MediaItemViewModel> _loadedItems = [];
-    private MediaItem? _currentFolder;
-    private bool _isShowingUnifiedCatalog = true;
     private CancellationTokenSource? _expansionCts;
+    private bool _suppressSelectionNotification;
+
+    public event Action<string, string, bool>? SyncItemSelectionToWebView;
 
     public MainViewModel(Dispatcher dispatcher)
     {
@@ -77,7 +78,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         };
         _apiHttpClient = new HttpClient(apiHandler)
         {
-            Timeout = TimeSpan.FromSeconds(40)
+            Timeout = TimeSpan.FromSeconds(45)
         };
 
         var inspectorHandler = new HttpClientHandler
@@ -123,31 +124,31 @@ public sealed class MainViewModel : ObservableObject, IDisposable
                                ?? ConcurrencyOptions[1];
 
         Profiles = new ObservableCollection<EstirahaProfile>(_settings.Profiles);
-        _activeProfile = Profiles.FirstOrDefault(p => p.Id == _settings.ActiveProfileId) ?? Profiles[0];
+        AlHamoorProfile = Profiles.FirstOrDefault(p => p.Id == "alhamoor-emby") ?? Profiles[0];
+        SecondPortalProfile = Profiles.FirstOrDefault(p => p.Id == "estiraha-portal-2") ?? Profiles.Last();
+
+        _activeProfile = Profiles.FirstOrDefault(p => p.Id == _settings.ActiveProfileId) ?? AlHamoorProfile;
+        _currentAddressBarUrl = _activeProfile.BaseUrl;
 
         _destinationDirectory = _settings.DefaultDownloadDirectory;
         _createSubfoldersBySeries = _settings.CreateSubfoldersBySeries;
         _skipExistingCompletedFiles = _settings.SkipExistingCompletedFiles;
         UpdateFreeSpaceText();
 
-        RootLibraries = new ObservableCollection<MediaItemViewModel>();
-        CurrentItems = new ObservableCollection<MediaItemViewModel>();
-        Breadcrumbs = new ObservableCollection<NavigationBreadcrumb>();
+        DetectedPageItems = new ObservableCollection<MediaItemViewModel>();
         Downloads = new ObservableCollection<DownloadTaskViewModel>();
 
-        RefreshCommand = new AsyncRelayCommand(RefreshCurrentAsync);
-        NavigateBackCommand = new AsyncRelayCommand(NavigateBackAsync, () => _backStack.Count > 0);
-        NavigateUpCommand = new AsyncRelayCommand(NavigateUpAsync, () => Breadcrumbs.Count > 1);
-        NavigateAllCatalogCommand = new AsyncRelayCommand(LoadAllCatalogAsync);
-        NavigateRootLibrariesCommand = new AsyncRelayCommand(LoadRootLibrariesViewAsync);
-        SearchCommand = new AsyncRelayCommand(ExecuteSearchAsync);
-        SetFilterAllCommand = new RelayCommand(() => FilterMode = CatalogFilterMode.All);
-        SetFilterSeriesCommand = new RelayCommand(() => FilterMode = CatalogFilterMode.SeriesOnly);
-        SetFilterMoviesCommand = new RelayCommand(() => FilterMode = CatalogFilterMode.MoviesOnly);
-        SelectAllCommand = new RelayCommand(SelectAllVisible);
-        ClearSelectionCommand = new RelayCommand(ClearSelection);
-        DownloadSelectedCommand = new AsyncRelayCommand(DownloadSelectedAsync, () => SelectedCount > 0);
-        DownloadEntireLibraryCommand = new AsyncRelayCommand(DownloadEntireLibraryAsync);
+        SwitchToAlHamoorCommand = new RelayCommand(() => ActiveProfile = AlHamoorProfile);
+        SwitchToSecondPortalCommand = new RelayCommand(() => ActiveProfile = SecondPortalProfile);
+
+        SelectCurrentFolderCommand = new RelayCommand(SelectCurrentOpenFolderForActiveProfile);
+        SelectAllCommand = new RelayCommand(SelectAllDetectedInActivePage);
+        ClearSelectionCommand = new RelayCommand(ClearAllSelections);
+
+        CopySeriesAndEpisodesCommand = new AsyncRelayCommand(CopySeriesAndEpisodesAsync, () => SelectedCount > 0);
+        CopyFolderCompleteCommand = new AsyncRelayCommand(CopyFolderCompleteAsync, () => SelectedCount > 0);
+        DownloadSelectedCommand = new AsyncRelayCommand(DownloadSelectedAutoAsync, () => SelectedCount > 0);
+
         CancelExpansionCommand = new RelayCommand(() => _expansionCts?.Cancel());
         BrowseDestinationCommand = new RelayCommand(BrowseDestinationFolder);
         OpenDestinationFolderCommand = new RelayCommand(OpenDestinationFolder);
@@ -159,12 +160,14 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         ResumeAllDownloadsCommand = new RelayCommand(ResumeAllDownloads);
         CancelAllDownloadsCommand = new RelayCommand(CancelAllDownloads);
         ClearCompletedDownloadsCommand = new RelayCommand(ClearCompletedDownloads);
+
+        RefreshActiveSessionStatus();
     }
 
+    public EstirahaProfile AlHamoorProfile { get; }
+    public EstirahaProfile SecondPortalProfile { get; }
     public ObservableCollection<EstirahaProfile> Profiles { get; }
-    public ObservableCollection<MediaItemViewModel> RootLibraries { get; }
-    public ObservableCollection<MediaItemViewModel> CurrentItems { get; }
-    public ObservableCollection<NavigationBreadcrumb> Breadcrumbs { get; }
+    public ObservableCollection<MediaItemViewModel> DetectedPageItems { get; }
     public ObservableCollection<DownloadTaskViewModel> Downloads { get; }
     public IReadOnlyList<ConcurrencyOption> ConcurrencyOptions { get; }
 
@@ -185,21 +188,38 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             _settings.ActiveProfileId = value.Id;
             _settingsStore.Save(_settings);
 
-            OnPropertyChanged(nameof(IsSecondPortalActive));
-            OnPropertyChanged(nameof(ActiveProfileUrl));
-            _backStack.Clear();
-            _currentFolder = null;
-            Breadcrumbs.Clear();
-            RootLibraries.Clear();
-            _loadedItems.Clear();
-            CurrentItems.Clear();
+            OnPropertyChanged(nameof(IsAlHamoorTabActive));
+            OnPropertyChanged(nameof(IsSecondPortalTabActive));
+            CurrentAddressBarUrl = _currentPageUrlByProfile.TryGetValue(value.Id, out var url) && !string.IsNullOrWhiteSpace(url)
+                ? url
+                : value.BaseUrl;
+
+            RefreshDetectedItemsView();
+            RefreshActiveSessionStatus();
             UpdateSelectionSummary();
-            _ = LoadAllCatalogAsync();
         }
     }
 
-    public bool IsSecondPortalActive => ActiveProfile.Kind == EstirahaKind.WebPortal;
-    public string ActiveProfileUrl => ActiveProfile.BaseUrl;
+    public bool IsAlHamoorTabActive => ActiveProfile.Id == AlHamoorProfile.Id;
+    public bool IsSecondPortalTabActive => ActiveProfile.Id == SecondPortalProfile.Id;
+
+    public string CurrentAddressBarUrl
+    {
+        get => _currentAddressBarUrl;
+        set => SetProperty(ref _currentAddressBarUrl, value);
+    }
+
+    public string ActiveSessionStatusText
+    {
+        get => _activeSessionStatusText;
+        private set => SetProperty(ref _activeSessionStatusText, value);
+    }
+
+    public bool ShowInPageOverlay
+    {
+        get => _showInPageOverlay;
+        set => SetProperty(ref _showInPageOverlay, value);
+    }
 
     public bool IsBusy
     {
@@ -217,12 +237,6 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     {
         get => _statusMessage;
         set => SetProperty(ref _statusMessage, value);
-    }
-
-    public string SearchQuery
-    {
-        get => _searchQuery;
-        set => SetProperty(ref _searchQuery, value);
     }
 
     public string DestinationDirectory
@@ -289,25 +303,6 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         }
     }
 
-    public CatalogFilterMode FilterMode
-    {
-        get => _filterMode;
-        set
-        {
-            if (SetProperty(ref _filterMode, value))
-            {
-                ApplyFilterToVisibleItems();
-                OnPropertyChanged(nameof(IsFilterAll));
-                OnPropertyChanged(nameof(IsFilterSeries));
-                OnPropertyChanged(nameof(IsFilterMovies));
-            }
-        }
-    }
-
-    public bool IsFilterAll => _filterMode == CatalogFilterMode.All;
-    public bool IsFilterSeries => _filterMode == CatalogFilterMode.SeriesOnly;
-    public bool IsFilterMovies => _filterMode == CatalogFilterMode.MoviesOnly;
-
     public double OverallProgressPercentage
     {
         get => _overallProgressPercentage;
@@ -338,52 +333,47 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         private set => SetProperty(ref _hasDownloadTasks, value);
     }
 
-    public int SelectedCount => _loadedItems.Count(i => i.IsSelected);
+    public int SelectedCount => _crossProfileSelections.Count;
 
     public string SelectionSummaryText
     {
         get
         {
-            var selected = _loadedItems.Where(i => i.IsSelected).ToList();
-            if (selected.Count == 0)
+            if (_crossProfileSelections.Count == 0)
             {
-                var seriesCount = _loadedItems.Count(i => i.ItemType == MediaItemType.Series);
-                var moviesCount = _loadedItems.Count(i => i.ItemType == MediaItemType.Movie);
-                return seriesCount > 0 || moviesCount > 0
-                    ? $"المعروض: {CurrentItems.Count} عنصر ({seriesCount} مسلسل · {moviesCount} فيلم)"
-                    : $"عدد العناصر: {CurrentItems.Count}";
+                return $"العناصر المكتشفة في الصفحة الحالية: {DetectedPageItems.Count}";
             }
 
-            var selSeries = selected.Count(i => i.ItemType == MediaItemType.Series);
-            var selMovies = selected.Count(i => i.ItemType == MediaItemType.Movie);
-            var selOther = selected.Count - selSeries - selMovies;
+            var byProfile = _crossProfileSelections.Values
+                .GroupBy(x => x.Profile.DisplayName)
+                .Select(g => $"{g.Count()} من {g.Key}")
+                .ToList();
 
-            var parts = new List<string>();
-            if (selSeries > 0) parts.Add($"{selSeries} مسلسل");
-            if (selMovies > 0) parts.Add($"{selMovies} فيلم");
-            if (selOther > 0) parts.Add($"{selOther} عنصر");
-
-            return $"المحدد: {string.Join(" و ", parts)} (إجمالي {selected.Count})";
+            var prefix = byProfile.Count > 1 ? "المحدد من الاستراحتين" : "المحدد";
+            return $"{prefix}: {_crossProfileSelections.Count} عنصر ({string.Join(" · ", byProfile)})";
         }
     }
 
-    public string DownloadButtonLabel => SelectedCount > 0
+    public string CopySeriesButtonLabel => SelectedCount > 0
+        ? $"نسخ المسلسل وحلقاته ({SelectedCount})"
+        : "نسخ المسلسل وحلقاته";
+
+    public string CopyFolderButtonLabel => SelectedCount > 0
+        ? $"نسخ المجلد بالكامل ({SelectedCount})"
+        : "نسخ المجلد بالكامل";
+
+    public string DownloadSelectedButtonLabel => SelectedCount > 0
         ? $"تنزيل المحدد ({SelectedCount})"
         : "تنزيل المحدد";
 
-    public AsyncRelayCommand RefreshCommand { get; }
-    public AsyncRelayCommand NavigateBackCommand { get; }
-    public AsyncRelayCommand NavigateUpCommand { get; }
-    public AsyncRelayCommand NavigateAllCatalogCommand { get; }
-    public AsyncRelayCommand NavigateRootLibrariesCommand { get; }
-    public AsyncRelayCommand SearchCommand { get; }
-    public RelayCommand SetFilterAllCommand { get; }
-    public RelayCommand SetFilterSeriesCommand { get; }
-    public RelayCommand SetFilterMoviesCommand { get; }
+    public RelayCommand SwitchToAlHamoorCommand { get; }
+    public RelayCommand SwitchToSecondPortalCommand { get; }
+    public RelayCommand SelectCurrentFolderCommand { get; }
     public RelayCommand SelectAllCommand { get; }
     public RelayCommand ClearSelectionCommand { get; }
+    public AsyncRelayCommand CopySeriesAndEpisodesCommand { get; }
+    public AsyncRelayCommand CopyFolderCompleteCommand { get; }
     public AsyncRelayCommand DownloadSelectedCommand { get; }
-    public AsyncRelayCommand DownloadEntireLibraryCommand { get; }
     public RelayCommand CancelExpansionCommand { get; }
     public RelayCommand BrowseDestinationCommand { get; }
     public RelayCommand OpenDestinationFolderCommand { get; }
@@ -399,380 +389,307 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     public IEstirahaConnector GetConnector(EstirahaProfile profile) =>
         profile.Kind == EstirahaKind.EmbyServer ? _embyConnector : _portalConnector;
 
-    public string GetProfileSecret(EstirahaProfile profile) =>
-        _settingsStore.GetProfileSecret(profile);
+    public string GetProfileSecret(EstirahaProfile profile)
+    {
+        if (_liveSecretsByProfile.TryGetValue(profile.Id, out var live) && !string.IsNullOrWhiteSpace(live))
+            return live;
+
+        return _settingsStore.GetProfileSecret(profile);
+    }
 
     public void SaveProfileChanges(EstirahaProfile profile, string? newSecretOrNull)
     {
         if (newSecretOrNull is not null)
         {
+            _liveSecretsByProfile[profile.Id] = newSecretOrNull;
             _settingsStore.SetProfileSecret(profile, newSecretOrNull);
         }
 
         _settingsStore.Save(_settings);
-        OnPropertyChanged(nameof(ActiveProfileUrl));
-        OnPropertyChanged(nameof(IsSecondPortalActive));
+        RefreshActiveSessionStatus();
     }
 
     /// <summary>
-    /// Loads the unified library-wide catalog (ALL Series + ALL Movies directly on the main screen)
-    /// while also populating the sidebar libraries list.
+    /// Automatically captures the user's already-logged-in Emby WebView session (UserId + AccessToken)
+    /// so the user never needs to sign in twice.
     /// </summary>
-    public async Task LoadAllCatalogAsync()
+    public void UpdateLiveEmbySession(EstirahaProfile profile, string userId, string accessToken)
     {
-        IsBusy = true;
-        BusyMessage = $"جاري جلب جميع المسلسلات والأفلام من {ActiveProfile.DisplayName}...";
-        StatusMessage = BusyMessage;
-
-        try
-        {
-            var connector = GetConnector(ActiveProfile);
-            var secret = GetProfileSecret(ActiveProfile);
-
-            var rootsTask = connector.GetRootItemsAsync(ActiveProfile, secret);
-            var catalogTask = connector.GetAllCatalogItemsAsync(ActiveProfile, secret);
-
-            var roots = await rootsTask;
-            var catalog = await catalogTask;
-
-            _currentFolder = null;
-            _isShowingUnifiedCatalog = true;
-            _backStack.Clear();
-            Breadcrumbs.Clear();
-            Breadcrumbs.Add(new NavigationBreadcrumb
-            {
-                Id = "__ALL_CATALOG__",
-                Title = $"{ActiveProfile.DisplayName} — كل المسلسلات والأفلام",
-                ItemType = MediaItemType.Library
-            });
-
-            RootLibraries.Clear();
-            foreach (var item in roots.Where(i => i.IsContainer))
-            {
-                RootLibraries.Add(new MediaItemViewModel(item));
-            }
-
-            PopulateLoadedItems(catalog.Count > 0 ? catalog : roots);
-
-            var seriesCount = _loadedItems.Count(i => i.ItemType == MediaItemType.Series);
-            var moviesCount = _loadedItems.Count(i => i.ItemType == MediaItemType.Movie);
-            StatusMessage = _loadedItems.Count > 0
-                ? $"تم تحميل المكتبة الشاملة: {seriesCount} مسلسل و {moviesCount} فيلم (المجموع {_loadedItems.Count} عنصر). حدّد ما تريد ثم اضغط تنزيل المحدد."
-                : $"تم الاتصال بـ {ActiveProfile.DisplayName}، لا توجد عناصر مباشرة في الصفحة الرئيسية.";
-        }
-        catch (UnauthorizedAccessException ex)
-        {
-            _loadedItems.Clear();
-            CurrentItems.Clear();
-            RootLibraries.Clear();
-            UpdateSelectionSummary();
-            StatusMessage = ex.Message;
-        }
-        catch (Exception ex)
-        {
-            _loadedItems.Clear();
-            CurrentItems.Clear();
-            UpdateSelectionSummary();
-            StatusMessage = $"تعذّر تحميل المكتبة: {ex.Message}";
-        }
-        finally
-        {
-            IsBusy = false;
-            RaiseNavCommands();
-        }
-    }
-
-    public async Task LoadRootLibrariesViewAsync()
-    {
-        IsBusy = true;
-        BusyMessage = $"جاري تحميل مجلدات {ActiveProfile.DisplayName}...";
-        try
-        {
-            var connector = GetConnector(ActiveProfile);
-            var secret = GetProfileSecret(ActiveProfile);
-            var items = await connector.GetRootItemsAsync(ActiveProfile, secret);
-
-            _currentFolder = null;
-            _isShowingUnifiedCatalog = false;
-            _backStack.Clear();
-            Breadcrumbs.Clear();
-            Breadcrumbs.Add(new NavigationBreadcrumb
-            {
-                Id = "__ROOT__",
-                Title = ActiveProfile.DisplayName,
-                ItemType = MediaItemType.Library
-            });
-
-            RootLibraries.Clear();
-            foreach (var item in items.Where(i => i.IsContainer))
-                RootLibraries.Add(new MediaItemViewModel(item));
-
-            PopulateLoadedItems(items);
-            StatusMessage = $"تم تحميل {items.Count} مكتبة/مجلد رئيسي.";
-        }
-        catch (Exception ex)
-        {
-            StatusMessage = $"تعذّر تحميل المجلدات: {ex.Message}";
-        }
-        finally
-        {
-            IsBusy = false;
-            RaiseNavCommands();
-        }
-    }
-
-    public async Task OpenItemAsync(MediaItemViewModel itemVm)
-    {
-        if (!itemVm.IsContainer)
+        if (string.IsNullOrWhiteSpace(userId) || string.IsNullOrWhiteSpace(accessToken))
             return;
 
-        IsBusy = true;
-        BusyMessage = $"جاري فتح {itemVm.Name}...";
-        StatusMessage = BusyMessage;
+        profile.UserId = userId;
+        _liveSecretsByProfile[profile.Id] = accessToken;
 
-        try
+        if (profile.RememberCredentials)
         {
-            var connector = GetConnector(ActiveProfile);
-            var secret = GetProfileSecret(ActiveProfile);
-            var children = await connector.GetChildrenAsync(ActiveProfile, secret, itemVm.Model);
+            _settingsStore.SetProfileSecret(profile, accessToken);
+            _settingsStore.Save(_settings);
+        }
 
-            _backStack.Push(_currentFolder);
-            _currentFolder = itemVm.Model;
-            _isShowingUnifiedCatalog = false;
+        RefreshActiveSessionStatus();
+        StatusMessage = $"تم التعرف تلقائياً على جلسة تسجيل الدخول في {profile.DisplayName} — يمكنك التحديد والتنزيل مباشرة.";
+    }
 
-            var existingIndex = -1;
-            for (int i = 0; i < Breadcrumbs.Count; i++)
+    /// <summary>
+    /// Automatically syncs live authorized cookies from WebView2 for Estiraha 2 (or cookie-authenticated portals).
+    /// </summary>
+    public void UpdateLivePortalCookies(EstirahaProfile profile, string cookieHeader)
+    {
+        if (profile.Kind != EstirahaKind.WebPortal || string.IsNullOrWhiteSpace(cookieHeader))
+            return;
+
+        _liveSecretsByProfile[profile.Id] = cookieHeader;
+        profile.AuthMode = AuthMode.BrowserSessionCookies;
+
+        if (profile.RememberCredentials)
+        {
+            _settingsStore.SetProfileSecret(profile, cookieHeader);
+            _settingsStore.Save(_settings);
+        }
+
+        RefreshActiveSessionStatus();
+    }
+
+    public void UpdateCurrentBrowserLocation(EstirahaProfile profile, string url, string title, string? embyParentId = null)
+    {
+        if (!string.IsNullOrWhiteSpace(url))
+            _currentPageUrlByProfile[profile.Id] = url;
+        if (!string.IsNullOrWhiteSpace(title))
+            _currentPageTitleByProfile[profile.Id] = title;
+        if (embyParentId is not null)
+            _currentEmbyParentIdByProfile[profile.Id] = embyParentId;
+
+        if (profile.Id == ActiveProfile.Id && !string.IsNullOrWhiteSpace(url))
+        {
+            CurrentAddressBarUrl = url;
+        }
+    }
+
+    public void SyncDetectedPageItemsFromWebView(
+        EstirahaProfile profile,
+        string pageUrl,
+        string pageTitle,
+        string? embyParentId,
+        IReadOnlyList<WebViewDetectedItem> detected)
+    {
+        UpdateCurrentBrowserLocation(profile, pageUrl, pageTitle, embyParentId);
+
+        var list = new List<MediaItemViewModel>(detected.Count);
+        foreach (var raw in detected)
+        {
+            var mediaItem = WebViewSessionParser.ToMediaItem(raw, profile);
+            var vm = new MediaItemViewModel(mediaItem);
+            var key = BuildSelectionKey(profile.Id, mediaItem.Id);
+            vm.IsSelected = raw.IsSelected || _crossProfileSelections.ContainsKey(key);
+
+            if (vm.IsSelected)
             {
-                if (Breadcrumbs[i].Id == itemVm.Id)
+                _crossProfileSelections[key] = (profile, mediaItem);
+            }
+
+            var ownerProfile = profile;
+            vm.PropertyChanged += (_, e) =>
+            {
+                if (_suppressSelectionNotification) return;
+                if (e.PropertyName == nameof(MediaItemViewModel.IsSelected))
                 {
-                    existingIndex = i;
-                    break;
+                    var itemKey = BuildSelectionKey(ownerProfile.Id, vm.Id);
+                    if (vm.IsSelected)
+                        _crossProfileSelections[itemKey] = (ownerProfile, vm.Model);
+                    else
+                        _crossProfileSelections.Remove(itemKey);
+
+                    SyncItemSelectionToWebView?.Invoke(ownerProfile.Id, vm.Id, vm.IsSelected);
+                    UpdateSelectionSummary();
+                }
+            };
+
+            list.Add(vm);
+        }
+
+        _detectedItemsByProfile[profile.Id] = list;
+        if (profile.Id == ActiveProfile.Id)
+        {
+            RefreshDetectedItemsView();
+        }
+        UpdateSelectionSummary();
+    }
+
+    public void ApplySelectionFromWebView(EstirahaProfile profile, WebViewDetectedItem? rawItem, bool isSelected)
+    {
+        if (rawItem is null)
+            return;
+
+        var mediaItem = WebViewSessionParser.ToMediaItem(rawItem, profile);
+        var key = BuildSelectionKey(profile.Id, mediaItem.Id);
+
+        if (isSelected)
+            _crossProfileSelections[key] = (profile, mediaItem);
+        else
+            _crossProfileSelections.Remove(key);
+
+        if (_detectedItemsByProfile.TryGetValue(profile.Id, out var list))
+        {
+            var match = list.FirstOrDefault(v => string.Equals(v.Id, mediaItem.Id, StringComparison.OrdinalIgnoreCase));
+            if (match is not null)
+            {
+                _suppressSelectionNotification = true;
+                try
+                {
+                    match.IsSelected = isSelected;
+                }
+                finally
+                {
+                    _suppressSelectionNotification = false;
                 }
             }
+        }
 
-            if (existingIndex >= 0)
-            {
-                while (Breadcrumbs.Count > existingIndex + 1)
-                    Breadcrumbs.RemoveAt(Breadcrumbs.Count - 1);
-            }
-            else
-            {
-                Breadcrumbs.Add(new NavigationBreadcrumb
-                {
-                    Id = itemVm.Id,
-                    Title = itemVm.Name,
-                    ItemType = itemVm.ItemType
-                });
-            }
-
-            PopulateLoadedItems(children);
-            StatusMessage = $"المجلد: {itemVm.Name} — {children.Count} عنصر.";
-        }
-        catch (Exception ex)
-        {
-            StatusMessage = $"تعذّر فتح {itemVm.Name}: {ex.Message}";
-        }
-        finally
-        {
-            IsBusy = false;
-            RaiseNavCommands();
-        }
+        UpdateSelectionSummary();
     }
 
-    public async Task NavigateToBreadcrumbAsync(NavigationBreadcrumb crumb)
+    public void ClearSelectionsForProfile(EstirahaProfile profile)
     {
-        if (crumb.Id == "__ALL_CATALOG__")
+        var keys = _crossProfileSelections.Keys
+            .Where(k => k.StartsWith(profile.Id + "::", StringComparison.OrdinalIgnoreCase))
+            .ToList();
+        foreach (var k in keys)
+            _crossProfileSelections.Remove(k);
+
+        if (_detectedItemsByProfile.TryGetValue(profile.Id, out var list))
         {
-            await LoadAllCatalogAsync();
-            return;
+            _suppressSelectionNotification = true;
+            try
+            {
+                foreach (var vm in list) vm.IsSelected = false;
+            }
+            finally
+            {
+                _suppressSelectionNotification = false;
+            }
         }
 
-        if (crumb.Id == "__ROOT__")
+        UpdateSelectionSummary();
+    }
+
+    public void SelectCurrentOpenFolderForActiveProfile()
+    {
+        var profile = ActiveProfile;
+        var pageUrl = _currentPageUrlByProfile.TryGetValue(profile.Id, out var u) ? u : CurrentAddressBarUrl;
+        var pageTitle = _currentPageTitleByProfile.TryGetValue(profile.Id, out var t) ? t : profile.DisplayName;
+        var embyParentId = _currentEmbyParentIdByProfile.TryGetValue(profile.Id, out var p) ? p : string.Empty;
+
+        SelectCurrentOpenFolder(profile, pageUrl, pageTitle, embyParentId);
+    }
+
+    public void SelectCurrentOpenFolder(EstirahaProfile profile, string pageUrl, string pageTitle, string? embyParentId)
+    {
+        MediaItem folderItem;
+        if (profile.Kind == EstirahaKind.EmbyServer)
         {
-            await LoadRootLibrariesViewAsync();
-            return;
+            if (string.IsNullOrWhiteSpace(embyParentId))
+            {
+                StatusMessage = "افتح مجلداً أو مسلسلاً أو موسماً داخل Emby أولاً ثم اضغط «تحديد المجلد بالكامل».";
+                return;
+            }
+
+            folderItem = new MediaItem
+            {
+                Id = embyParentId,
+                ProfileId = profile.Id,
+                Name = string.IsNullOrWhiteSpace(pageTitle) ? embyParentId : pageTitle.Replace(" - Emby", "").Trim(),
+                ItemType = MediaItemType.Folder,
+                PermissionNote = "المجلد المفتوح حالياً في المتصفح"
+            };
+        }
+        else
+        {
+            if (string.IsNullOrWhiteSpace(pageUrl) || !Uri.TryCreate(pageUrl, UriKind.Absolute, out var uri))
+            {
+                StatusMessage = "افتح المجلد المطلوب داخل المتصفح أولاً.";
+                return;
+            }
+
+            var folderName = Uri.UnescapeDataString(uri.AbsolutePath.TrimEnd('/').Split('/').LastOrDefault() ?? string.Empty);
+            if (string.IsNullOrWhiteSpace(folderName))
+                folderName = string.IsNullOrWhiteSpace(pageTitle) ? profile.DisplayName : pageTitle;
+
+            folderItem = new MediaItem
+            {
+                Id = pageUrl,
+                ProfileId = profile.Id,
+                Name = folderName,
+                ItemType = MediaItemType.Folder,
+                PermissionNote = "المجلد المفتوح حالياً في المتصفح"
+            };
         }
 
-        var idx = Breadcrumbs.IndexOf(crumb);
-        if (idx < 0) return;
+        var key = BuildSelectionKey(profile.Id, folderItem.Id);
+        _crossProfileSelections[key] = (profile, folderItem);
+        UpdateSelectionSummary();
+        StatusMessage = $"تم تحديد المجلد المفتوح بالكامل: «{folderItem.Name}». اضغط «نسخ المجلد بالكامل» أو «تنزيل المحدد».";
+    }
 
-        while (Breadcrumbs.Count > idx + 1)
-            Breadcrumbs.RemoveAt(Breadcrumbs.Count - 1);
-
-        var targetModel = new MediaItem
+    public async Task CopySingleItemFromWebViewAsync(
+        EstirahaProfile profile,
+        WebViewDetectedItem rawItem,
+        CopyOperationMode mode)
+    {
+        var mediaItem = WebViewSessionParser.ToMediaItem(rawItem, profile);
+        var single = new List<CrossProfileSelectionItem>
         {
-            Id = crumb.Id,
-            ProfileId = ActiveProfile.Id,
-            Name = crumb.Title,
-            ItemType = crumb.ItemType
+            new()
+            {
+                Profile = profile,
+                Connector = GetConnector(profile),
+                UnprotectedSecret = GetProfileSecret(profile),
+                Item = mediaItem
+            }
         };
 
-        await OpenItemAsync(new MediaItemViewModel(targetModel));
+        await ExpandAndEnqueueMultiProfileAsync(single, mode, clearSelectionAfter: false);
     }
 
-    private async Task RefreshCurrentAsync()
+    private async Task CopySeriesAndEpisodesAsync()
     {
-        if (_currentFolder is null)
-        {
-            if (_isShowingUnifiedCatalog)
-                await LoadAllCatalogAsync();
-            else
-                await LoadRootLibrariesViewAsync();
-            return;
-        }
+        var selections = BuildCrossProfileSelections();
+        if (selections.Count == 0) return;
 
-        IsBusy = true;
-        BusyMessage = $"جاري تحديث {_currentFolder.Name}...";
-        try
-        {
-            var connector = GetConnector(ActiveProfile);
-            var secret = GetProfileSecret(ActiveProfile);
-            var children = await connector.GetChildrenAsync(ActiveProfile, secret, _currentFolder);
-            PopulateLoadedItems(children);
-            StatusMessage = $"تم تحديث {_currentFolder.Name} ({children.Count} عنصر).";
-        }
-        catch (Exception ex)
-        {
-            StatusMessage = $"تعذّر التحديث: {ex.Message}";
-        }
-        finally
-        {
-            IsBusy = false;
-        }
+        await ExpandAndEnqueueMultiProfileAsync(selections, CopyOperationMode.SeriesAndEpisodes, clearSelectionAfter: true);
     }
 
-    private async Task NavigateBackAsync()
+    private async Task CopyFolderCompleteAsync()
     {
-        if (_backStack.Count == 0)
-            return;
+        var selections = BuildCrossProfileSelections();
+        if (selections.Count == 0) return;
 
-        var previous = _backStack.Pop();
-        if (previous is null)
-        {
-            await LoadAllCatalogAsync();
-            return;
-        }
-
-        IsBusy = true;
-        BusyMessage = $"جاري الرجوع إلى {previous.Name}...";
-        try
-        {
-            var connector = GetConnector(ActiveProfile);
-            var secret = GetProfileSecret(ActiveProfile);
-            var children = await connector.GetChildrenAsync(ActiveProfile, secret, previous);
-            _currentFolder = previous;
-            if (Breadcrumbs.Count > 1)
-                Breadcrumbs.RemoveAt(Breadcrumbs.Count - 1);
-
-            PopulateLoadedItems(children);
-            StatusMessage = $"تم الرجوع إلى {previous.Name}.";
-        }
-        catch (Exception ex)
-        {
-            StatusMessage = $"تعذّر الرجوع: {ex.Message}";
-        }
-        finally
-        {
-            IsBusy = false;
-            RaiseNavCommands();
-        }
+        await ExpandAndEnqueueMultiProfileAsync(selections, CopyOperationMode.FullFolderMirror, clearSelectionAfter: true);
     }
 
-    private async Task NavigateUpAsync()
+    private async Task DownloadSelectedAutoAsync()
     {
-        if (Breadcrumbs.Count <= 1)
-            return;
+        var selections = BuildCrossProfileSelections();
+        if (selections.Count == 0) return;
 
-        var parentCrumb = Breadcrumbs[Breadcrumbs.Count - 2];
-        await NavigateToBreadcrumbAsync(parentCrumb);
+        await ExpandAndEnqueueMultiProfileAsync(selections, CopyOperationMode.AutoSmart, clearSelectionAfter: true);
     }
 
-    private async Task ExecuteSearchAsync()
-    {
-        if (string.IsNullOrWhiteSpace(SearchQuery))
-        {
-            await RefreshCurrentAsync();
-            return;
-        }
-
-        IsBusy = true;
-        BusyMessage = $"جاري البحث عن \"{SearchQuery}\"...";
-        StatusMessage = BusyMessage;
-
-        try
-        {
-            var connector = GetConnector(ActiveProfile);
-            var secret = GetProfileSecret(ActiveProfile);
-            var results = await connector.SearchAsync(ActiveProfile, secret, SearchQuery);
-            PopulateLoadedItems(results);
-            StatusMessage = $"نتائج البحث عن \"{SearchQuery}\": {results.Count} عنصر.";
-        }
-        catch (Exception ex)
-        {
-            StatusMessage = $"تعذّر البحث: {ex.Message}";
-        }
-        finally
-        {
-            IsBusy = false;
-        }
-    }
-
-    private async Task DownloadSelectedAsync()
-    {
-        var selectedModels = _loadedItems
-            .Where(i => i.IsSelected)
-            .Select(i => i.Model)
+    private List<CrossProfileSelectionItem> BuildCrossProfileSelections() =>
+        _crossProfileSelections.Values
+            .Select(entry => new CrossProfileSelectionItem
+            {
+                Profile = entry.Profile,
+                Connector = GetConnector(entry.Profile),
+                UnprotectedSecret = GetProfileSecret(entry.Profile),
+                Item = entry.Item
+            })
             .ToList();
 
-        if (selectedModels.Count == 0)
-            return;
-
-        await ExpandAndEnqueueBatchAsync(selectedModels, clearSelectionAfter: true);
-    }
-
-    private async Task DownloadEntireLibraryAsync()
-    {
-        var confirm = MessageBox.Show(
-            $"سيقوم البرنامج بجلب جميع المسلسلات (بكل مواسمها وحلقاتها) وجميع الأفلام في \"{ActiveProfile.DisplayName}\" وإضافتها إلى قائمة التنزيل الموحدة مع تخطي الملفات المكررة.\n\nهل تريد المتابعة؟",
-            "تأكيد تنزيل جميع محتويات المكتبة",
-            MessageBoxButton.YesNo,
-            MessageBoxImage.Question,
-            MessageBoxResult.No,
-            MessageBoxOptions.RtlReading | MessageBoxOptions.RightAlign);
-
-        if (confirm != MessageBoxResult.Yes)
-            return;
-
-        IReadOnlyList<MediaItem> allCatalog;
-        IsBusy = true;
-        BusyMessage = "جاري قراءة جميع محتويات المكتبة...";
-        try
-        {
-            var connector = GetConnector(ActiveProfile);
-            var secret = GetProfileSecret(ActiveProfile);
-            allCatalog = await connector.GetAllCatalogItemsAsync(ActiveProfile, secret);
-        }
-        catch (Exception ex)
-        {
-            IsBusy = false;
-            StatusMessage = $"تعذّر جلب محتويات المكتبة: {ex.Message}";
-            return;
-        }
-        finally
-        {
-            IsBusy = false;
-        }
-
-        if (allCatalog.Count == 0)
-        {
-            StatusMessage = "لا توجد مسلسلات أو أفلام متاحة للتنزيل في هذه المكتبة.";
-            return;
-        }
-
-        await ExpandAndEnqueueBatchAsync(allCatalog, clearSelectionAfter: false);
-    }
-
-    private async Task ExpandAndEnqueueBatchAsync(IReadOnlyList<MediaItem> targetItems, bool clearSelectionAfter)
+    private async Task ExpandAndEnqueueMultiProfileAsync(
+        IReadOnlyList<CrossProfileSelectionItem> selections,
+        CopyOperationMode mode,
+        bool clearSelectionAfter)
     {
         if (string.IsNullOrWhiteSpace(DestinationDirectory))
         {
@@ -781,15 +698,19 @@ public sealed class MainViewModel : ObservableObject, IDisposable
                 return;
         }
 
-        var connector = GetConnector(ActiveProfile);
-        var secret = GetProfileSecret(ActiveProfile);
-
         _expansionCts?.Cancel();
         _expansionCts?.Dispose();
         _expansionCts = new CancellationTokenSource();
 
+        var modeTitle = mode switch
+        {
+            CopyOperationMode.SeriesAndEpisodes => "نسخ المسلسل وحلقاته",
+            CopyOperationMode.FullFolderMirror => "نسخ المجلد بالكامل",
+            _ => "تنزيل المحدد"
+        };
+
         IsBusy = true;
-        BusyMessage = $"جاري فحص وتجهيز {targetItems.Count} عنصر محدد (المواسم والحلقات والأفلام)...";
+        BusyMessage = $"جاري استكشاف المحتويات وتجهيز ({modeTitle}) لـ {selections.Count} عنصر...";
         StatusMessage = BusyMessage;
 
         int queuedCount = 0;
@@ -806,26 +727,26 @@ public sealed class MainViewModel : ObservableObject, IDisposable
                 StatusMessage = p.MessageArabic;
             });
 
-            var expansion = await _expansionService.ExpandSelectionAsync(
-                connector,
-                ActiveProfile,
-                secret,
-                targetItems,
+            var expansion = await _expansionService.ExpandMultiProfileSelectionAsync(
+                selections,
+                mode,
                 progress,
                 _expansionCts.Token);
 
             selectionDupCount = expansion.SkippedDuplicatesInSelection;
             skippedReasons = expansion.SkippedReasons;
 
+            bool preserveSubfolders = mode == CopyOperationMode.FullFolderMirror || CreateSubfoldersBySeries;
+
             foreach (var entry in expansion.Entries)
             {
                 var outcome = _downloadManager.EnqueueWithResult(
-                    ActiveProfile,
+                    entry.Profile,
                     entry.Item,
                     entry.Spec,
                     DestinationDirectory,
-                    CreateSubfoldersBySeries,
-                    SkipExistingCompletedFiles);
+                    createSubfolders: preserveSubfolders,
+                    skipIfAlreadyExists: SkipExistingCompletedFiles);
 
                 switch (outcome.Outcome)
                 {
@@ -843,40 +764,36 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         }
         catch (OperationCanceledException)
         {
-            StatusMessage = "تم إلغاء عملية تجهيز التنزيل الجماعي.";
+            StatusMessage = "تم إلغاء عملية التجهيز.";
             return;
         }
         catch (Exception ex)
         {
-            StatusMessage = $"حدث خطأ أثناء تجهيز القائمة: {ex.Message}";
+            StatusMessage = $"حدث خطأ أثناء التجهيز: {ex.Message}";
             return;
         }
         finally
         {
             IsBusy = false;
-            BusyMessage = "جاري تحميل البيانات من الاستراحة...";
+            BusyMessage = "جاري تجهيز ملفات التنزيل...";
         }
 
         if (clearSelectionAfter)
         {
-            ClearSelection();
+            ClearAllSelections();
         }
 
-        var summaryParts = new List<string> { $"تمت إضافة {queuedCount} ملفاً إلى قائمة التنزيل الموحدة" };
+        var summaryParts = new List<string> { $"({modeTitle}) تمت إضافة {queuedCount} ملفاً فعلياً إلى قائمة التنزيل" };
         var totalSkippedDup = duplicateQueueCount + existingDiskCount + selectionDupCount;
         if (totalSkippedDup > 0)
-        {
             summaryParts.Add($"تم منع/تخطي {totalSkippedDup} ملف مكرر أو موجود مسبقاً");
-        }
         if (skippedReasons.Count > 0)
-        {
-            summaryParts.Add($"تعذّر إدراج {skippedReasons.Count} ملف ({skippedReasons[0]})");
-        }
+            summaryParts.Add($"لم يُسمح أو تعذّر جلب {skippedReasons.Count} عنصر ({skippedReasons[0]})");
 
         StatusMessage = string.Join(" · ", summaryParts) + ".";
     }
 
-    public void QueueDirectAuthorizedUrl(string url, string suggestedFileName, string? cookieHeader)
+    public void QueueDirectAuthorizedUrl(EstirahaProfile profile, string url, string suggestedFileName, string? cookieHeader)
     {
         if (string.IsNullOrWhiteSpace(DestinationDirectory))
         {
@@ -892,11 +809,11 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             headers["Cookie"] = cookieHeader;
         }
 
-        var cleanName = PathSanitizer.SanitizeFileName(suggestedFileName, "portal_download.mp4");
+        var cleanName = PathSanitizer.SanitizeFileName(suggestedFileName, "download.mp4");
         var mediaItem = new MediaItem
         {
             Id = url,
-            ProfileId = ActiveProfile.Id,
+            ProfileId = profile.Id,
             Name = cleanName,
             FileName = cleanName,
             ItemType = MediaItemType.VideoFile,
@@ -908,14 +825,12 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         {
             Url = url,
             SuggestedFileName = cleanName,
-            RelativeSubfolder = Path.Combine(
-                LibraryBatchExpansionService.MoviesFolderName,
-                PathSanitizer.SanitizeFileName(ActiveProfile.DisplayName, "Portal")),
+            RelativeSubfolder = PathSanitizer.SanitizeFileName(profile.DisplayName, "Downloads"),
             Headers = headers
         };
 
         var result = _downloadManager.EnqueueWithResult(
-            ActiveProfile,
+            profile,
             mediaItem,
             spec,
             DestinationDirectory,
@@ -923,73 +838,81 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             SkipExistingCompletedFiles);
 
         StatusMessage = result.Outcome == EnqueueOutcome.Queued
-            ? $"تم التقاط تنزيل مصرح به من البوابة وإضافته للقائمة: {cleanName}"
+            ? $"تم التقاط تنزيل مصرح به من المتصفح المدمج وإضافته للقائمة: {cleanName}"
             : $"{cleanName}: {result.ReasonArabic}";
     }
 
-    private void PopulateLoadedItems(IReadOnlyList<MediaItem> items)
+    public void QueueDirectAuthorizedUrl(string url, string suggestedFileName, string? cookieHeader) =>
+        QueueDirectAuthorizedUrl(ActiveProfile, url, suggestedFileName, cookieHeader);
+
+    private void RefreshDetectedItemsView()
     {
-        _loadedItems.Clear();
-        foreach (var item in items)
+        DetectedPageItems.Clear();
+        if (_detectedItemsByProfile.TryGetValue(ActiveProfile.Id, out var list))
         {
-            var vm = new MediaItemViewModel(item);
-            vm.PropertyChanged += (_, e) =>
-            {
-                if (e.PropertyName == nameof(MediaItemViewModel.IsSelected))
-                {
-                    UpdateSelectionSummary();
-                }
-            };
-            _loadedItems.Add(vm);
+            foreach (var vm in list)
+                DetectedPageItems.Add(vm);
         }
-
-        ApplyFilterToVisibleItems();
-        UpdateSelectionSummary();
-    }
-
-    private void ApplyFilterToVisibleItems()
-    {
-        CurrentItems.Clear();
-        IEnumerable<MediaItemViewModel> filtered = _filterMode switch
-        {
-            CatalogFilterMode.SeriesOnly => _loadedItems.Where(i =>
-                i.ItemType is MediaItemType.Series or MediaItemType.Season or MediaItemType.Episode),
-            CatalogFilterMode.MoviesOnly => _loadedItems.Where(i =>
-                i.ItemType is MediaItemType.Movie or MediaItemType.VideoFile),
-            _ => _loadedItems
-        };
-
-        foreach (var vm in filtered)
-        {
-            CurrentItems.Add(vm);
-        }
-
         OnPropertyChanged(nameof(SelectionSummaryText));
     }
 
-    private void SelectAllVisible()
+    private void RefreshActiveSessionStatus()
     {
-        foreach (var item in CurrentItems)
+        var secret = GetProfileSecret(ActiveProfile);
+        if (ActiveProfile.Kind == EstirahaKind.EmbyServer)
+        {
+            ActiveSessionStatusText = !string.IsNullOrWhiteSpace(secret) && !string.IsNullOrWhiteSpace(ActiveProfile.UserId)
+                ? "جلسة Emby نشطة (مُلتقطة من المتصفح المدمج)"
+                : "سجّل الدخول داخل صفحة Emby في المتصفح المدمج";
+        }
+        else
+        {
+            ActiveSessionStatusText = !string.IsNullOrWhiteSpace(secret)
+                ? "جلسة البوابة نشطة (Cookies من المتصفح المدمج)"
+                : "تصفّح أو سجّل الدخول داخل البوابة في المتصفح المدمج";
+        }
+    }
+
+    private void SelectAllDetectedInActivePage()
+    {
+        foreach (var item in DetectedPageItems)
         {
             item.IsSelected = true;
         }
         UpdateSelectionSummary();
     }
 
-    private void ClearSelection()
+    private void ClearAllSelections()
     {
-        foreach (var item in _loadedItems)
+        _crossProfileSelections.Clear();
+        _suppressSelectionNotification = true;
+        try
         {
-            item.IsSelected = false;
+            foreach (var list in _detectedItemsByProfile.Values)
+            {
+                foreach (var vm in list)
+                    vm.IsSelected = false;
+            }
         }
+        finally
+        {
+            _suppressSelectionNotification = false;
+        }
+
         UpdateSelectionSummary();
     }
+
+    private string BuildSelectionKey(string profileId, string itemId) => $"{profileId}::{itemId}";
 
     private void UpdateSelectionSummary()
     {
         OnPropertyChanged(nameof(SelectedCount));
         OnPropertyChanged(nameof(SelectionSummaryText));
-        OnPropertyChanged(nameof(DownloadButtonLabel));
+        OnPropertyChanged(nameof(CopySeriesButtonLabel));
+        OnPropertyChanged(nameof(CopyFolderButtonLabel));
+        OnPropertyChanged(nameof(DownloadSelectedButtonLabel));
+        CopySeriesAndEpisodesCommand.RaiseCanExecuteChanged();
+        CopyFolderCompleteCommand.RaiseCanExecuteChanged();
         DownloadSelectedCommand.RaiseCanExecuteChanged();
     }
 
@@ -1053,10 +976,8 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             _downloadManager.Resume(vm.Id);
     }
 
-    private void CancelAllDownloads()
-    {
+    private void CancelAllDownloads() =>
         _downloadManager.CancelAll(deletePartialFiles: true);
-    }
 
     private void ClearCompletedDownloads()
     {
@@ -1077,18 +998,12 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         {
             var existing = Downloads.FirstOrDefault(d => d.Id == record.Id);
             if (existing is null)
-            {
                 Downloads.Add(new DownloadTaskViewModel(record));
-            }
             else
-            {
                 existing.UpdateFrom(record);
-            }
 
             if (record.Status == DownloadStatus.Completed)
-            {
                 UpdateFreeSpaceText();
-            }
         });
     }
 
@@ -1159,12 +1074,6 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         {
             FreeSpaceText = string.Empty;
         }
-    }
-
-    private void RaiseNavCommands()
-    {
-        NavigateBackCommand.RaiseCanExecuteChanged();
-        NavigateUpCommand.RaiseCanExecuteChanged();
     }
 
     public void Dispose()

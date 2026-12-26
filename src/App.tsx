@@ -28,6 +28,7 @@ const FILES: ProjectFileEntry[] = projectData.files;
 const VERSION: string = projectData.version;
 const ZIP_SIZE_BYTES: number = projectData.zipSizeBytes;
 const EXE_SIZE_BYTES: number = projectData.exeSizeBytes;
+const EXE_FILE_NAME: string = projectData.exeFileName;
 const EXE_SHA256: string = projectData.exeSha256;
 const TESTS_PASSED: number = projectData.testsPassed;
 const TESTS_TOTAL: number = projectData.testsTotal;
@@ -167,8 +168,8 @@ export default function App() {
           </nav>
 
           <a
-            href="/EstirahaLibraryCopier-v1.1.0-win-x64.exe"
-            download="EstirahaLibraryCopier-v1.1.0-win-x64.exe"
+            href={`/${EXE_FILE_NAME}`}
+            download={EXE_FILE_NAME}
             className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-white bg-[#0F6CBD] hover:bg-[#0C5AA0] rounded-md transition-colors whitespace-nowrap shrink-0"
           >
             <Download className="w-4 h-4" />
@@ -333,18 +334,19 @@ export default function App() {
                 <p className="text-sm text-slate-600 mt-2 leading-relaxed">
                   تم بناء الإصدار <strong>{VERSION}</strong> فعلياً باستخدام .NET 8 SDK 8.0.428 مع ترجمة
                   جميع ملفات XAML/BAML، ونجاح جميع اختبارات xUnit ({TESTS_PASSED}/{TESTS_TOTAL}) بما فيها
-                  اختبارات التحديد الجماعي المتعدد للمسلسلات والأفلام وتنظيم مجلدات المواسم ومنع التكرار
-                  والتنزيل التتابعي والمتزامن، وإنتاج ملف EstirahaLibraryCopier-v{VERSION}-win-x64.exe جاهز
-                  للتنزيل مباشرة.
+                  اختبارات تنزيل فعلية عبر خوادم HTTP محلية مع التحقق ببصمة SHA-256 لجسر التصفح والتحديد داخل{' '}
+                  <strong>WebView2</strong> وطريقتي <strong>«نسخ المسلسل وحلقاته»</strong> و
+                  <strong>«نسخ المجلد بالكامل»</strong> على الاستراحتين مع استكمال HTTP Range (206)، وإنتاج ملف{' '}
+                  {EXE_FILE_NAME} جاهز للتنزيل مباشرة.
                 </p>
                 <div className="mt-4 flex flex-wrap items-center gap-3">
                   <a
-                    href="/EstirahaLibraryCopier-v1.1.0-win-x64.exe"
-                    download="EstirahaLibraryCopier-v1.1.0-win-x64.exe"
+                    href={`/${EXE_FILE_NAME}`}
+                    download={EXE_FILE_NAME}
                     className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-white bg-[#0F6CBD] hover:bg-[#0C5AA0] rounded-md transition-colors"
                   >
                     <Download className="w-4 h-4" />
-                    <span>تحميل EstirahaLibraryCopier-v{VERSION}-win-x64.exe ({formatBytes(EXE_SIZE_BYTES)})</span>
+                    <span>تحميل {EXE_FILE_NAME} ({formatBytes(EXE_SIZE_BYTES)})</span>
                   </a>
                   <a
                     href="/EstirahaLibraryCopier-Windows.zip"

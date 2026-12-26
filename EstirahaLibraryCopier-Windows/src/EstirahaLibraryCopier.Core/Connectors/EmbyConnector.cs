@@ -488,7 +488,7 @@ public sealed class EmbyConnector : IEstirahaConnector
             "series" => MediaItemType.Series,
             "season" => MediaItemType.Season,
             "episode" => MediaItemType.Episode,
-            "video" => MediaItemType.VideoFile,
+            "video" or "musicvideo" => MediaItemType.VideoFile,
             _ => isFolder == true ? MediaItemType.Folder : MediaItemType.OtherFile
         };
     }

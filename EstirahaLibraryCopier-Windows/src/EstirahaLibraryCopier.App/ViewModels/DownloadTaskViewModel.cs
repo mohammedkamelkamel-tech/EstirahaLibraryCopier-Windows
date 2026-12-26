@@ -29,6 +29,7 @@ public sealed class DownloadTaskViewModel : ObservableObject
     public string DisplayName { get; }
     public string FileName { get; }
     public string DestinationPath { get; }
+    public string DestinationFolderSummary => System.IO.Path.GetDirectoryName(DestinationPath) ?? string.Empty;
 
     public long? TotalBytes
     {

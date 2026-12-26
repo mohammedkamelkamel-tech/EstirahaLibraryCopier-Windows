@@ -232,6 +232,11 @@ public sealed partial class HttpPortalConnector : IEstirahaConnector
         return ParseHtmlLinks(html, pageUri, profile.Id, relativeFolder);
     }
 
+    private static readonly HashSet<string> NonDownloadablePageExtensions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".html", ".htm", ".php", ".asp", ".aspx", ".jsp", ".cgi"
+    };
+
     public static IReadOnlyList<MediaItem> ParseHtmlLinks(
         string html,
         Uri pageUri,
@@ -285,6 +290,13 @@ public sealed partial class HttpPortalConnector : IEstirahaConnector
                 resolvedUri.AbsolutePath.TrimEnd('/').Split('/').LastOrDefault() ?? string.Empty);
 
             var ext = isFolder ? string.Empty : Path.GetExtension(decodedSegment);
+
+            // Skip non-file web navigation pages when listing directory contents
+            if (!isFolder && (string.IsNullOrWhiteSpace(ext) || NonDownloadablePageExtensions.Contains(ext)))
+            {
+                continue;
+            }
+
             var itemType = isFolder
                 ? MediaItemType.Folder
                 : VideoExtensions.Contains(ext)
@@ -292,15 +304,6 @@ public sealed partial class HttpPortalConnector : IEstirahaConnector
                     : SubtitleExtensions.Contains(ext)
                         ? MediaItemType.Subtitle
                         : MediaItemType.OtherFile;
-
-            // Only show folders and downloadable media/subtitle/archive files
-            if (!isFolder && itemType == MediaItemType.OtherFile &&
-                !ext.Equals(".zip", StringComparison.OrdinalIgnoreCase) &&
-                !ext.Equals(".rar", StringComparison.OrdinalIgnoreCase) &&
-                !ext.Equals(".mp3", StringComparison.OrdinalIgnoreCase))
-            {
-                continue;
-            }
 
             var displayName = !string.IsNullOrWhiteSpace(rawLabel) && rawLabel != rawHref
                 ? rawLabel.TrimEnd('/')
@@ -321,14 +324,52 @@ public sealed partial class HttpPortalConnector : IEstirahaConnector
                 Container = ext.TrimStart('.'),
                 CanDownload = !isFolder,
                 DirectDownloadUrl = isFolder ? null : resolvedUri.AbsoluteUri,
-                PermissionNote = isFolder ? string.Empty : "رابط مباشر من البوابة"
+                PermissionNote = isFolder ? "مجلد قابل للنسخ بالكامل" : "ملف متاح للتنزيل من البوابة"
             });
         }
 
-        return results
-            .OrderByDescending(i => i.IsContainer)
-            .ThenBy(i => i.Name, StringComparer.CurrentCultureIgnoreCase)
-            .ToList();
+        // Also detect direct <video src="..."> and <source src="..."> links on portal pages (same-origin only)
+        foreach (Match mediaMatch in MediaSourceRegex().Matches(html))
+        {
+            var rawSrc = WebUtility.HtmlDecode(mediaMatch.Groups[1].Value).Trim();
+            if (string.IsNullOrWhiteSpace(rawSrc) ||
+                !Uri.TryCreate(pageUri, rawSrc, out var resolvedMedia))
+            {
+                continue;
+            }
+
+            if (resolvedMedia.Scheme is not ("http" or "https") ||
+                !string.Equals(resolvedMedia.Host, pageUri.Host, StringComparison.OrdinalIgnoreCase) ||
+                resolvedMedia.Port != pageUri.Port)
+            {
+                continue;
+            }
+
+            if (!seenUrls.Add(resolvedMedia.AbsoluteUri))
+                continue;
+
+            var fileName = Uri.UnescapeDataString(
+                resolvedMedia.AbsolutePath.TrimEnd('/').Split('/').LastOrDefault() ?? "video.mp4");
+            var ext = Path.GetExtension(fileName);
+
+            results.Add(new MediaItem
+            {
+                Id = resolvedMedia.AbsoluteUri,
+                ProfileId = profileId,
+                Name = fileName,
+                FileName = fileName,
+                ItemType = VideoExtensions.Contains(ext) ? MediaItemType.VideoFile : MediaItemType.OtherFile,
+                ParentId = pageUri.AbsoluteUri,
+                RelativeFolderPath = relativeFolder,
+                Container = ext.TrimStart('.'),
+                CanDownload = true,
+                DirectDownloadUrl = resolvedMedia.AbsoluteUri,
+                PermissionNote = "رابط فيديو مباشر من البوابة"
+            });
+        }
+
+        // Preserve original server order
+        return results;
     }
 
     private static void ApplyPortalAuth(
@@ -402,4 +443,7 @@ public sealed partial class HttpPortalConnector : IEstirahaConnector
 
     [GeneratedRegex("<[^>]+>")]
     private static partial Regex HtmlTagRegex();
+
+    [GeneratedRegex("<(?:video|source)\\s+[^>]*src\\s*=\\s*['\"]([^'\"]+)['\"]", RegexOptions.IgnoreCase)]
+    private static partial Regex MediaSourceRegex();
 }
