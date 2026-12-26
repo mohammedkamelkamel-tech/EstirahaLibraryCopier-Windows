@@ -30,6 +30,7 @@ public sealed class MediaItem
     public int? ProductionYear { get; set; }
     public int? SeasonNumber { get; set; }
     public int? EpisodeNumber { get; set; }
+    public int? ChildCount { get; set; }
     public string SeriesName { get; set; } = string.Empty;
     public string Container { get; set; } = string.Empty;
     public string Resolution { get; set; } = string.Empty;

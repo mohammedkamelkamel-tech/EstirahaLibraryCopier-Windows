@@ -25,7 +25,12 @@ interface ProjectFileEntry {
 type ActiveSection = 'files' | 'build' | 'portal2';
 
 const FILES: ProjectFileEntry[] = projectData.files;
+const VERSION: string = projectData.version;
 const ZIP_SIZE_BYTES: number = projectData.zipSizeBytes;
+const EXE_SIZE_BYTES: number = projectData.exeSizeBytes;
+const EXE_SHA256: string = projectData.exeSha256;
+const TESTS_PASSED: number = projectData.testsPassed;
+const TESTS_TOTAL: number = projectData.testsTotal;
 
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} بايت`;
@@ -162,12 +167,12 @@ export default function App() {
           </nav>
 
           <a
-            href="/EstirahaLibraryCopier-Windows.zip"
-            download="EstirahaLibraryCopier-Windows.zip"
+            href="/EstirahaLibraryCopier-v1.1.0-win-x64.exe"
+            download="EstirahaLibraryCopier-v1.1.0-win-x64.exe"
             className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-white bg-[#0F6CBD] hover:bg-[#0C5AA0] rounded-md transition-colors whitespace-nowrap shrink-0"
           >
             <Download className="w-4 h-4" />
-            <span>تحميل المشروع ZIP</span>
+            <span>تحميل EXE (الإصدار {VERSION})</span>
           </a>
         </div>
       </header>
@@ -176,12 +181,12 @@ export default function App() {
       <div className="bg-white border-b border-slate-200 px-6 py-3">
         <div className="max-w-[1440px] mx-auto flex flex-wrap items-center justify-between gap-4 text-xs text-slate-600">
           <div className="flex flex-wrap items-center gap-2.5">
-            <span className="font-semibold text-slate-900">C# · .NET 8 · WPF (RTL)</span>
+            <span className="font-semibold text-slate-900">الإصدار {VERSION} · C# · .NET 8 · WPF (RTL)</span>
             <span aria-hidden="true">/</span>
-            <span>win-x64 Self-Contained Single-File EXE</span>
+            <span>win-x64 Self-Contained Single-File EXE ({formatBytes(EXE_SIZE_BYTES)})</span>
             <span aria-hidden="true">/</span>
-            <span className="text-emerald-700 font-medium">
-              البناء ناجح (0 أخطاء) · الاختبارات 7/7 ناجحة
+            <span className="text-emerald-700 font-medium tabular-nums">
+              البناء ناجح (0 أخطاء) · الاختبارات {TESTS_PASSED}/{TESTS_TOTAL} ناجحة
             </span>
           </div>
           <div className="flex items-center gap-3 tabular-nums">
@@ -189,7 +194,13 @@ export default function App() {
             <span aria-hidden="true">·</span>
             <span>{totalLines.toLocaleString('en-US')} سطر برمجي</span>
             <span aria-hidden="true">·</span>
-            <span>حجم الأرشيف {formatBytes(ZIP_SIZE_BYTES)}</span>
+            <a
+              href="/EstirahaLibraryCopier-Windows.zip"
+              download="EstirahaLibraryCopier-Windows.zip"
+              className="text-[#0F6CBD] font-medium hover:underline"
+            >
+              تحميل الكود المصدري ZIP ({formatBytes(ZIP_SIZE_BYTES)})
+            </a>
           </div>
         </div>
       </div>
@@ -317,12 +328,35 @@ export default function App() {
             <div className="lg:col-span-7 bg-white border border-slate-200 rounded-lg p-6 space-y-6">
               <div>
                 <h1 className="text-xl font-bold text-slate-900">
-                  البناء وإنتاج ملف EXE عبر GitHub Actions
+                  إصدار EXE الجديد ({VERSION}) والبناء عبر GitHub Actions
                 </h1>
                 <p className="text-sm text-slate-600 mt-2 leading-relaxed">
-                  تم التحقق فعلياً من بناء الحل الكامل باستخدام .NET 8 SDK 8.0.428 مع ترجمة جميع
-                  ملفات XAML/BAML، ونجاح جميع اختبارات xUnit السبعة، ونشر ملف
-                  EstirahaLibraryCopier.exe أحادي ومستقل لنظام win-x64.
+                  تم بناء الإصدار <strong>{VERSION}</strong> فعلياً باستخدام .NET 8 SDK 8.0.428 مع ترجمة
+                  جميع ملفات XAML/BAML، ونجاح جميع اختبارات xUnit ({TESTS_PASSED}/{TESTS_TOTAL}) بما فيها
+                  اختبارات التحديد الجماعي المتعدد للمسلسلات والأفلام وتنظيم مجلدات المواسم ومنع التكرار
+                  والتنزيل التتابعي والمتزامن، وإنتاج ملف EstirahaLibraryCopier-v{VERSION}-win-x64.exe جاهز
+                  للتنزيل مباشرة.
+                </p>
+                <div className="mt-4 flex flex-wrap items-center gap-3">
+                  <a
+                    href="/EstirahaLibraryCopier-v1.1.0-win-x64.exe"
+                    download="EstirahaLibraryCopier-v1.1.0-win-x64.exe"
+                    className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-white bg-[#0F6CBD] hover:bg-[#0C5AA0] rounded-md transition-colors"
+                  >
+                    <Download className="w-4 h-4" />
+                    <span>تحميل EstirahaLibraryCopier-v{VERSION}-win-x64.exe ({formatBytes(EXE_SIZE_BYTES)})</span>
+                  </a>
+                  <a
+                    href="/EstirahaLibraryCopier-Windows.zip"
+                    download="EstirahaLibraryCopier-Windows.zip"
+                    className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold border border-slate-200 rounded-md hover:bg-slate-50 text-slate-800 transition-colors"
+                  >
+                    <Download className="w-4 h-4" />
+                    <span>تحميل الكود المصدري ZIP ({formatBytes(ZIP_SIZE_BYTES)})</span>
+                  </a>
+                </div>
+                <p className="mt-2 text-[11.5px] font-mono text-slate-500 break-all" dir="ltr">
+                  SHA-256: {EXE_SHA256}
                 </p>
               </div>
 
@@ -395,7 +429,9 @@ dotnet publish src/EstirahaLibraryCopier.App/EstirahaLibraryCopier.App.csproj \\
                 </div>
                 <div className="py-3 flex items-center justify-between gap-4">
                   <dt className="text-slate-500">اختبارات xUnit</dt>
-                  <dd className="font-semibold text-emerald-700 tabular-nums">7 / 7 ناجحة</dd>
+                  <dd className="font-semibold text-emerald-700 tabular-nums">
+                    {TESTS_PASSED} / {TESTS_TOTAL} ناجحة
+                  </dd>
                 </div>
                 <div className="py-3 flex items-center justify-between gap-4">
                   <dt className="text-slate-500">هدف النشر</dt>

@@ -8,29 +8,90 @@ using EstirahaLibraryCopier.Core.Utilities;
 namespace EstirahaLibraryCopier.Core.Downloads;
 
 /// <summary>
-/// Batch download manager supporting concurrent transfers, live speed/progress reporting,
-/// pause/resume via HTTP Range (206 Partial Content), ETag validation, and disk space checks.
+/// Unified FIFO batch download manager supporting sequential or configurable concurrent transfers,
+/// live per-file and overall batch progress, pause/resume/cancel via HTTP Range (206 Partial Content),
+/// duplicate prevention (in-queue & on-disk), ETag validation, and disk space checks.
 /// </summary>
 public sealed class ResumableDownloadManager : IDisposable
 {
     private readonly HttpClient _httpClient;
-    private readonly SemaphoreSlim _concurrencyGate;
+    private readonly object _schedulerLock = new();
+    private readonly Queue<string> _pendingQueue = new();
+    private readonly List<string> _insertionOrder = [];
     private readonly ConcurrentDictionary<string, DownloadTaskRecord> _tasks = new();
     private readonly ConcurrentDictionary<string, CancellationTokenSource> _activeTokens = new();
     private readonly ConcurrentDictionary<string, Task> _runningWorkers = new();
 
+    private int _maxConcurrentDownloads;
+    private int _activeWorkerCount;
+    private bool _disposed;
+
     public event Action<DownloadTaskRecord>? TaskUpdated;
+    public event Action<BatchProgressSnapshot>? BatchProgressUpdated;
 
     public ResumableDownloadManager(HttpClient httpClient, int maxConcurrentDownloads = 2)
     {
         _httpClient = httpClient;
-        var limit = Math.Clamp(maxConcurrentDownloads, 1, 6);
-        _concurrencyGate = new SemaphoreSlim(limit, limit);
+        _maxConcurrentDownloads = Math.Clamp(maxConcurrentDownloads, 1, 6);
     }
 
-    public IReadOnlyCollection<DownloadTaskRecord> Tasks => _tasks.Values.ToList();
+    public int MaxConcurrentDownloads
+    {
+        get
+        {
+            lock (_schedulerLock)
+            {
+                return _maxConcurrentDownloads;
+            }
+        }
+    }
+
+    public void SetMaxConcurrentDownloads(int maxConcurrentDownloads)
+    {
+        lock (_schedulerLock)
+        {
+            _maxConcurrentDownloads = Math.Clamp(maxConcurrentDownloads, 1, 6);
+            DispatchPendingLocked();
+        }
+    }
+
+    public IReadOnlyList<DownloadTaskRecord> Tasks
+    {
+        get
+        {
+            lock (_schedulerLock)
+            {
+                var ordered = new List<DownloadTaskRecord>(_insertionOrder.Count);
+                foreach (var id in _insertionOrder)
+                {
+                    if (_tasks.TryGetValue(id, out var rec))
+                        ordered.Add(rec);
+                }
+                return ordered;
+            }
+        }
+    }
 
     public DownloadTaskRecord Enqueue(
+        EstirahaProfile profile,
+        MediaItem item,
+        DownloadRequestSpec spec,
+        string destinationRootDirectory,
+        bool createSubfolders = true,
+        bool skipIfAlreadyExists = true)
+    {
+        var result = EnqueueWithResult(
+            profile,
+            item,
+            spec,
+            destinationRootDirectory,
+            createSubfolders,
+            skipIfAlreadyExists);
+
+        return result.Record!;
+    }
+
+    public EnqueueResult EnqueueWithResult(
         EstirahaProfile profile,
         MediaItem item,
         DownloadRequestSpec spec,
@@ -45,6 +106,67 @@ public sealed class ResumableDownloadManager : IDisposable
             spec.SuggestedFileName);
 
         var tempPath = destinationPath + ".part";
+
+        // 1. Prevent duplicates already in queue / downloading / paused / completed
+        lock (_schedulerLock)
+        {
+            var duplicate = _tasks.Values.FirstOrDefault(existing =>
+                existing.Status is DownloadStatus.Queued
+                    or DownloadStatus.Downloading
+                    or DownloadStatus.Paused
+                    or DownloadStatus.Completed &&
+                (string.Equals(existing.DestinationPath, destinationPath, StringComparison.OrdinalIgnoreCase) ||
+                 (!string.IsNullOrWhiteSpace(item.Id) &&
+                  string.Equals(existing.ProfileId, profile.Id, StringComparison.OrdinalIgnoreCase) &&
+                  string.Equals(existing.ItemId, item.Id, StringComparison.OrdinalIgnoreCase)) ||
+                 string.Equals(existing.DownloadUrl, spec.Url, StringComparison.OrdinalIgnoreCase)));
+
+            if (duplicate is not null)
+            {
+                return new EnqueueResult
+                {
+                    Outcome = EnqueueOutcome.SkippedAlreadyInQueue,
+                    Record = duplicate,
+                    ReasonArabic = "الملف موجود بالفعل في قائمة التنزيل."
+                };
+            }
+        }
+
+        // 2. Prevent re-downloading files that already exist completely on disk
+        if (skipIfAlreadyExists && File.Exists(destinationPath))
+        {
+            var existingInfo = new FileInfo(destinationPath);
+            var expectedSize = spec.ExpectedSizeBytes ?? item.SizeBytes;
+            bool isAlreadyComplete = expectedSize.HasValue
+                ? existingInfo.Length == expectedSize.Value
+                : existingInfo.Length > 0;
+
+            if (isAlreadyComplete)
+            {
+                var skippedRecord = new DownloadTaskRecord
+                {
+                    ProfileId = profile.Id,
+                    ProfileName = profile.DisplayName,
+                    ItemId = item.Id,
+                    DisplayName = string.IsNullOrWhiteSpace(item.Name) ? spec.SuggestedFileName : item.Name,
+                    FileName = Path.GetFileName(destinationPath),
+                    DestinationPath = destinationPath,
+                    TempFilePath = tempPath,
+                    DownloadUrl = spec.Url,
+                    TotalBytes = existingInfo.Length,
+                    DownloadedBytes = existingInfo.Length,
+                    Status = DownloadStatus.Completed,
+                    CompletedAt = DateTimeOffset.UtcNow
+                };
+
+                return new EnqueueResult
+                {
+                    Outcome = EnqueueOutcome.SkippedAlreadyExistsOnDisk,
+                    Record = skippedRecord,
+                    ReasonArabic = "الملف موجود مسبقاً على القرص."
+                };
+            }
+        }
 
         var record = new DownloadTaskRecord
         {
@@ -61,30 +183,25 @@ public sealed class ResumableDownloadManager : IDisposable
             Status = DownloadStatus.Queued
         };
 
-        if (skipIfAlreadyExists && File.Exists(destinationPath))
-        {
-            var existingInfo = new FileInfo(destinationPath);
-            if (!record.TotalBytes.HasValue || existingInfo.Length == record.TotalBytes.Value)
-            {
-                record.DownloadedBytes = existingInfo.Length;
-                record.TotalBytes = existingInfo.Length;
-                record.Status = DownloadStatus.Completed;
-                record.CompletedAt = DateTimeOffset.UtcNow;
-                _tasks[record.Id] = record;
-                Notify(record);
-                return record;
-            }
-        }
-
         if (File.Exists(tempPath))
         {
             record.DownloadedBytes = new FileInfo(tempPath).Length;
         }
 
-        _tasks[record.Id] = record;
-        Notify(record);
-        StartWorker(record);
-        return record;
+        lock (_schedulerLock)
+        {
+            _tasks[record.Id] = record;
+            _insertionOrder.Add(record.Id);
+            _pendingQueue.Enqueue(record.Id);
+            Notify(record);
+            DispatchPendingLocked();
+        }
+
+        return new EnqueueResult
+        {
+            Outcome = EnqueueOutcome.Queued,
+            Record = record
+        };
     }
 
     public void Pause(string taskId)
@@ -117,17 +234,16 @@ public sealed class ResumableDownloadManager : IDisposable
 
         record.ErrorMessage = string.Empty;
         record.Status = DownloadStatus.Queued;
-        if (File.Exists(record.TempFilePath))
-        {
-            record.DownloadedBytes = new FileInfo(record.TempFilePath).Length;
-        }
-        else
-        {
-            record.DownloadedBytes = 0;
-        }
+        record.DownloadedBytes = File.Exists(record.TempFilePath)
+            ? new FileInfo(record.TempFilePath).Length
+            : 0;
 
-        Notify(record);
-        StartWorker(record);
+        lock (_schedulerLock)
+        {
+            _pendingQueue.Enqueue(record.Id);
+            Notify(record);
+            DispatchPendingLocked();
+        }
     }
 
     public void Cancel(string taskId, bool deletePartialFile = true)
@@ -153,43 +269,155 @@ public sealed class ResumableDownloadManager : IDisposable
         Notify(record);
     }
 
+    public void CancelAll(bool deletePartialFiles = true)
+    {
+        foreach (var record in _tasks.Values.ToList())
+        {
+            if (record.Status is DownloadStatus.Queued or DownloadStatus.Downloading or DownloadStatus.Paused)
+            {
+                Cancel(record.Id, deletePartialFiles);
+            }
+        }
+    }
+
     public void Remove(string taskId)
     {
         Cancel(taskId, deletePartialFile: false);
-        _tasks.TryRemove(taskId, out _);
-        _runningWorkers.TryRemove(taskId, out _);
+        lock (_schedulerLock)
+        {
+            _tasks.TryRemove(taskId, out _);
+            _insertionOrder.Remove(taskId);
+            _runningWorkers.TryRemove(taskId, out _);
+        }
+        BatchProgressUpdated?.Invoke(GetBatchProgressSnapshot());
+    }
+
+    public BatchProgressSnapshot GetBatchProgressSnapshot()
+    {
+        var all = _tasks.Values
+            .Where(t => t.Status != DownloadStatus.Cancelled)
+            .ToList();
+
+        if (all.Count == 0)
+        {
+            return new BatchProgressSnapshot();
+        }
+
+        int totalFiles = all.Count;
+        int completedFiles = all.Count(t => t.Status == DownloadStatus.Completed);
+        int activeFiles = all.Count(t => t.Status == DownloadStatus.Downloading);
+        int queuedFiles = all.Count(t => t.Status == DownloadStatus.Queued);
+        int pausedFiles = all.Count(t => t.Status == DownloadStatus.Paused);
+        int failedFiles = all.Count(t => t.Status == DownloadStatus.Failed);
+
+        long totalKnownBytes = all.Where(t => t.TotalBytes.HasValue && t.TotalBytes.Value > 0)
+            .Sum(t => t.TotalBytes!.Value);
+        long downloadedBytes = all.Sum(t => t.DownloadedBytes);
+        double combinedSpeed = all.Where(t => t.Status == DownloadStatus.Downloading)
+            .Sum(t => t.SpeedBytesPerSecond);
+
+        double overallPct;
+        bool allSizesKnown = all.All(t => t.TotalBytes.HasValue && t.TotalBytes.Value > 0);
+        if (allSizesKnown && totalKnownBytes > 0)
+        {
+            overallPct = Math.Clamp((double)downloadedBytes / totalKnownBytes * 100.0, 0.0, 100.0);
+        }
+        else
+        {
+            overallPct = Math.Clamp(all.Average(t => t.ProgressPercentage), 0.0, 100.0);
+        }
+
+        TimeSpan? eta = null;
+        if (activeFiles > 0 && combinedSpeed > 1 && totalKnownBytes > downloadedBytes)
+        {
+            eta = TimeSpan.FromSeconds((totalKnownBytes - downloadedBytes) / combinedSpeed);
+        }
+
+        return new BatchProgressSnapshot
+        {
+            TotalFiles = totalFiles,
+            CompletedFiles = completedFiles,
+            ActiveFiles = activeFiles,
+            QueuedFiles = queuedFiles,
+            PausedFiles = pausedFiles,
+            FailedFiles = failedFiles,
+            TotalKnownBytes = totalKnownBytes,
+            DownloadedBytes = downloadedBytes,
+            CombinedSpeedBytesPerSecond = combinedSpeed,
+            OverallPercentage = overallPct,
+            EstimatedTimeRemaining = eta
+        };
     }
 
     public async Task WaitForTaskAsync(string taskId, CancellationToken cancellationToken = default)
     {
-        if (_runningWorkers.TryGetValue(taskId, out var worker))
+        while (true)
         {
-            await worker.WaitAsync(cancellationToken);
+            cancellationToken.ThrowIfCancellationRequested();
+
+            if (!_tasks.TryGetValue(taskId, out var record))
+                return;
+
+            if (record.Status is DownloadStatus.Completed or DownloadStatus.Failed or DownloadStatus.Cancelled or DownloadStatus.Paused)
+                return;
+
+            if (_runningWorkers.TryGetValue(taskId, out var worker))
+            {
+                await worker.WaitAsync(cancellationToken);
+                return;
+            }
+
+            await Task.Delay(25, cancellationToken);
         }
     }
 
-    private void StartWorker(DownloadTaskRecord record)
+    public async Task WaitForAllAsync(CancellationToken cancellationToken = default)
     {
-        var cts = new CancellationTokenSource();
-        if (_activeTokens.TryRemove(record.Id, out var oldCts))
+        while (true)
         {
-            oldCts.Cancel();
-            oldCts.Dispose();
-        }
-        _activeTokens[record.Id] = cts;
+            cancellationToken.ThrowIfCancellationRequested();
+            bool hasPendingOrRunning = _tasks.Values.Any(t =>
+                t.Status is DownloadStatus.Queued or DownloadStatus.Downloading);
 
-        var worker = Task.Run(() => ExecuteDownloadAsync(record, cts.Token));
-        _runningWorkers[record.Id] = worker;
+            if (!hasPendingOrRunning)
+                return;
+
+            await Task.Delay(30, cancellationToken);
+        }
+    }
+
+    private void DispatchPendingLocked()
+    {
+        if (_disposed)
+            return;
+
+        while (_activeWorkerCount < _maxConcurrentDownloads && _pendingQueue.Count > 0)
+        {
+            var nextId = _pendingQueue.Dequeue();
+            if (!_tasks.TryGetValue(nextId, out var record))
+                continue;
+
+            if (record.Status != DownloadStatus.Queued)
+                continue;
+
+            _activeWorkerCount++;
+            var cts = new CancellationTokenSource();
+            if (_activeTokens.TryRemove(record.Id, out var oldCts))
+            {
+                oldCts.Cancel();
+                oldCts.Dispose();
+            }
+            _activeTokens[record.Id] = cts;
+
+            var worker = Task.Run(() => ExecuteDownloadAsync(record, cts.Token));
+            _runningWorkers[record.Id] = worker;
+        }
     }
 
     private async Task ExecuteDownloadAsync(DownloadTaskRecord record, CancellationToken cancellationToken)
     {
-        bool gateAcquired = false;
         try
         {
-            await _concurrencyGate.WaitAsync(cancellationToken);
-            gateAcquired = true;
-
             if (record.Status is DownloadStatus.Paused or DownloadStatus.Cancelled)
                 return;
 
@@ -233,7 +461,6 @@ public sealed class ResumableDownloadManager : IDisposable
                 HttpCompletionOption.ResponseHeadersRead,
                 cancellationToken);
 
-            // Handle case where file already completed on disk and server replies 416
             if (response.StatusCode == HttpStatusCode.RequestedRangeNotSatisfiable &&
                 record.TotalBytes.HasValue &&
                 existingBytes >= record.TotalBytes.Value)
@@ -274,7 +501,6 @@ public sealed class ResumableDownloadManager : IDisposable
             }
             else
             {
-                // Either fresh download or server ignored Range and returned 200 OK
                 fileMode = FileMode.Create;
                 existingBytes = 0;
                 record.DownloadedBytes = 0;
@@ -348,9 +574,10 @@ public sealed class ResumableDownloadManager : IDisposable
                 cts.Dispose();
             }
 
-            if (gateAcquired)
+            lock (_schedulerLock)
             {
-                _concurrencyGate.Release();
+                _activeWorkerCount = Math.Max(0, _activeWorkerCount - 1);
+                DispatchPendingLocked();
             }
         }
     }
@@ -420,10 +647,20 @@ public sealed class ResumableDownloadManager : IDisposable
         }
     }
 
-    private void Notify(DownloadTaskRecord record) => TaskUpdated?.Invoke(record);
+    private void Notify(DownloadTaskRecord record)
+    {
+        TaskUpdated?.Invoke(record);
+        BatchProgressUpdated?.Invoke(GetBatchProgressSnapshot());
+    }
 
     public void Dispose()
     {
+        lock (_schedulerLock)
+        {
+            _disposed = true;
+            _pendingQueue.Clear();
+        }
+
         foreach (var cts in _activeTokens.Values)
         {
             try
@@ -437,6 +674,5 @@ public sealed class ResumableDownloadManager : IDisposable
             }
         }
         _activeTokens.Clear();
-        _concurrencyGate.Dispose();
     }
 }

@@ -26,6 +26,7 @@ public interface IEstirahaConnector
     Task<ConnectionTestResult> TestConnectionAsync(EstirahaProfile profile, string? unprotectedSecret, CancellationToken cancellationToken = default);
     Task<AuthenticationResult> AuthenticateAsync(EstirahaProfile profile, string username, string passwordOrSecret, CancellationToken cancellationToken = default);
     Task<IReadOnlyList<MediaItem>> GetRootItemsAsync(EstirahaProfile profile, string? unprotectedSecret, CancellationToken cancellationToken = default);
+    Task<IReadOnlyList<MediaItem>> GetAllCatalogItemsAsync(EstirahaProfile profile, string? unprotectedSecret, CancellationToken cancellationToken = default);
     Task<IReadOnlyList<MediaItem>> GetChildrenAsync(EstirahaProfile profile, string? unprotectedSecret, MediaItem parent, CancellationToken cancellationToken = default);
     Task<IReadOnlyList<MediaItem>> SearchAsync(EstirahaProfile profile, string? unprotectedSecret, string query, CancellationToken cancellationToken = default);
     Task<DownloadRequestSpec> ResolveDownloadRequestAsync(EstirahaProfile profile, string? unprotectedSecret, MediaItem item, CancellationToken cancellationToken = default);

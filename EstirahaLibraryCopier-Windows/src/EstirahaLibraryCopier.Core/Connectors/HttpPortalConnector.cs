@@ -120,6 +120,16 @@ public sealed partial class HttpPortalConnector : IEstirahaConnector
         return FetchDirectoryPageAsync(profile, unprotectedSecret, startUri, relativeFolder: string.Empty, cancellationToken);
     }
 
+    public Task<IReadOnlyList<MediaItem>> GetAllCatalogItemsAsync(
+        EstirahaProfile profile,
+        string? unprotectedSecret,
+        CancellationToken cancellationToken = default)
+    {
+        // For standard HTTP web portals, the catalog root lists all top-level folders (series/categories)
+        // and movies directly exposed to the user's authorized session.
+        return GetRootItemsAsync(profile, unprotectedSecret, cancellationToken);
+    }
+
     public Task<IReadOnlyList<MediaItem>> GetChildrenAsync(
         EstirahaProfile profile,
         string? unprotectedSecret,

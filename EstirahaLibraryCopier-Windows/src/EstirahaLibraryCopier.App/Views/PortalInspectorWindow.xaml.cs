@@ -197,7 +197,7 @@ public partial class PortalInspectorWindow : Window
             _mainViewModel.SaveProfileChanges(_profile, cookieHeader);
 
             WebStatusText.Text = "تم استيراد جلسة الدخول وتشفيرها محلياً عبر Windows DPAPI. يمكنك الآن تحديث مستكشف الملفات.";
-            await _mainViewModel.LoadRootAsync();
+            await _mainViewModel.LoadAllCatalogAsync();
         }
         catch (Exception ex)
         {

@@ -21,7 +21,7 @@ public partial class MainWindow : Window
 
     private async void MainWindow_Loaded(object sender, RoutedEventArgs e)
     {
-        await _viewModel.LoadRootAsync();
+        await _viewModel.LoadAllCatalogAsync();
     }
 
     private async void ExplorerGrid_MouseDoubleClick(object sender, MouseButtonEventArgs e)
@@ -65,7 +65,7 @@ public partial class MainWindow : Window
 
         if (dialog.ShowDialog() == true)
         {
-            await _viewModel.LoadRootAsync();
+            await _viewModel.LoadAllCatalogAsync();
         }
     }
 

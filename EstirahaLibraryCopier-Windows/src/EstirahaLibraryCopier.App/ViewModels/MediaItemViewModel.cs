@@ -21,13 +21,42 @@ public sealed class MediaItemViewModel : ObservableObject
     public bool IsContainer => Model.IsContainer;
     public bool CanDownload => Model.CanDownload;
     public string TypeLabel => Model.GetArabicTypeLabel();
-    public string SizeText => Model.IsContainer ? "—" : FormattingHelper.FormatBytes(Model.SizeBytes);
+
+    public string SizeText
+    {
+        get
+        {
+            if (Model.ItemType == MediaItemType.Series)
+            {
+                return Model.ChildCount.HasValue && Model.ChildCount.Value > 0
+                    ? $"{Model.ChildCount.Value} حلقة/موسم"
+                    : "مسلسل كامل";
+            }
+
+            if (Model.ItemType == MediaItemType.Season && Model.ChildCount.HasValue && Model.ChildCount.Value > 0)
+            {
+                return $"{Model.ChildCount.Value} حلقة";
+            }
+
+            return Model.IsContainer ? "مجلد" : FormattingHelper.FormatBytes(Model.SizeBytes);
+        }
+    }
+
     public string YearText => Model.ProductionYear?.ToString() ?? "—";
+
     public string QualityText => !string.IsNullOrWhiteSpace(Model.Resolution)
         ? $"{Model.Resolution} {Model.Container}".Trim()
         : string.IsNullOrWhiteSpace(Model.Container) ? "—" : Model.Container.ToUpperInvariant();
+
     public string DurationText => FormattingHelper.FormatDuration(Model.Duration);
-    public string PermissionNote => Model.PermissionNote;
+
+    public string PermissionNote => Model.ItemType switch
+    {
+        MediaItemType.Series => "يُدرج جميع المواسم والحلقات تلقائياً",
+        MediaItemType.Season => "يُدرج جميع حلقات الموسم",
+        MediaItemType.Folder => "يُدرج ملفات المجلد ومجلداته الفرعية",
+        _ => Model.PermissionNote
+    };
 
     public string TypeGlyph => Model.ItemType switch
     {

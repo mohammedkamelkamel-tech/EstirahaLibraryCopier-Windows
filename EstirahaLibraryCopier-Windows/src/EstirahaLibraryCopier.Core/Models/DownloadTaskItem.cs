@@ -63,3 +63,33 @@ public sealed class DownloadTaskRecord
         }
     }
 }
+
+public enum EnqueueOutcome
+{
+    Queued = 0,
+    SkippedAlreadyInQueue = 1,
+    SkippedAlreadyExistsOnDisk = 2
+}
+
+public sealed class EnqueueResult
+{
+    public EnqueueOutcome Outcome { get; init; }
+    public DownloadTaskRecord? Record { get; init; }
+    public string ReasonArabic { get; init; } = string.Empty;
+}
+
+public sealed class BatchProgressSnapshot
+{
+    public int TotalFiles { get; init; }
+    public int CompletedFiles { get; init; }
+    public int ActiveFiles { get; init; }
+    public int QueuedFiles { get; init; }
+    public int PausedFiles { get; init; }
+    public int FailedFiles { get; init; }
+    public long TotalKnownBytes { get; init; }
+    public long DownloadedBytes { get; init; }
+    public double CombinedSpeedBytesPerSecond { get; init; }
+    public double OverallPercentage { get; init; }
+    public TimeSpan? EstimatedTimeRemaining { get; init; }
+}
+

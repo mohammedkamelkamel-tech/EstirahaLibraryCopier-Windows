@@ -293,6 +293,33 @@ public sealed class EmbyConnector : IEstirahaConnector
         return items.Select(dto => MapItem(dto, profile.Id, relativeFolder: string.Empty, isRootLibrary: true)).ToList();
     }
 
+    public async Task<IReadOnlyList<MediaItem>> GetAllCatalogItemsAsync(
+        EstirahaProfile profile,
+        string? unprotectedSecret,
+        CancellationToken cancellationToken = default)
+    {
+        EnsureAuthenticated(profile, unprotectedSecret);
+        var baseUri = NormalizeBaseUri(profile.BaseUrl);
+
+        var fields = "MediaSources,CanDownload,Path,ProductionYear,RunTimeTicks,ParentId,SeriesName,IndexNumber,ParentIndexNumber,ChildCount,RecursiveItemCount";
+        var endpoint = $"Users/{Uri.EscapeDataString(profile.UserId)}/Items" +
+                       $"?Recursive=true" +
+                       $"&IncludeItemTypes=Series,Movie" +
+                       $"&Fields={Uri.EscapeDataString(fields)}" +
+                       $"&SortBy=IsFolder,SortName&SortOrder=Ascending";
+
+        using var request = new HttpRequestMessage(HttpMethod.Get, new Uri(baseUri, endpoint));
+        ApplyHeaders(request, profile, unprotectedSecret);
+
+        using var response = await _httpClient.SendAsync(request, cancellationToken);
+        await EnsureSuccessOrThrowArabicAsync(response, cancellationToken);
+
+        var query = await response.Content.ReadFromJsonAsync<EmbyItemsResult>(JsonOptions, cancellationToken);
+        var items = query?.Items ?? [];
+
+        return items.Select(dto => MapItem(dto, profile.Id, relativeFolder: string.Empty, isRootLibrary: false)).ToList();
+    }
+
     public async Task<IReadOnlyList<MediaItem>> GetChildrenAsync(
         EstirahaProfile profile,
         string? unprotectedSecret,
@@ -302,7 +329,7 @@ public sealed class EmbyConnector : IEstirahaConnector
         EnsureAuthenticated(profile, unprotectedSecret);
         var baseUri = NormalizeBaseUri(profile.BaseUrl);
 
-        var fields = "MediaSources,CanDownload,Path,ProductionYear,RunTimeTicks,ParentId,SeriesName,IndexNumber,ParentIndexNumber";
+        var fields = "MediaSources,CanDownload,Path,ProductionYear,RunTimeTicks,ParentId,SeriesName,IndexNumber,ParentIndexNumber,ChildCount,RecursiveItemCount";
         var endpoint = $"Users/{Uri.EscapeDataString(profile.UserId)}/Items" +
                        $"?ParentId={Uri.EscapeDataString(parent.Id)}" +
                        $"&Fields={Uri.EscapeDataString(fields)}" +
@@ -433,6 +460,7 @@ public sealed class EmbyConnector : IEstirahaConnector
             ProductionYear = dto.ProductionYear,
             SeasonNumber = dto.ParentIndexNumber ?? (itemType == MediaItemType.Season ? dto.IndexNumber : null),
             EpisodeNumber = itemType == MediaItemType.Episode ? dto.IndexNumber : null,
+            ChildCount = dto.RecursiveItemCount ?? dto.ChildCount,
             SeriesName = dto.SeriesName ?? string.Empty,
             Container = container,
             Resolution = resolution,
@@ -609,6 +637,8 @@ public sealed class EmbyConnector : IEstirahaConnector
         public int? ProductionYear { get; set; }
         public int? IndexNumber { get; set; }
         public int? ParentIndexNumber { get; set; }
+        public int? ChildCount { get; set; }
+        public int? RecursiveItemCount { get; set; }
         public string? SeriesName { get; set; }
         public long? RunTimeTicks { get; set; }
         public bool? CanDownload { get; set; }
