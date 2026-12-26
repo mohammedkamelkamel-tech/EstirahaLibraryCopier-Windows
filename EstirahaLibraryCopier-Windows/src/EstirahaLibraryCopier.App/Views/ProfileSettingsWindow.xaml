@@ -1,0 +1,73 @@
+<Window x:Class="EstirahaLibraryCopier.App.Views.ProfileSettingsWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="إعدادات الاتصال والحساب"
+        Width="560"
+        Height="560"
+        ResizeMode="NoResize"
+        FlowDirection="RightToLeft"
+        FontFamily="Segoe UI"
+        FontSize="13"
+        Background="{StaticResource WindowBgBrush}"
+        WindowStartupLocation="CenterOwner">
+
+    <Grid Margin="18">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="*" />
+            <RowDefinition Height="Auto" />
+        </Grid.RowDefinitions>
+
+        <Border Grid.Row="0" Background="{StaticResource SurfaceBrush}" BorderBrush="{StaticResource BorderHairlineBrush}" BorderThickness="1" CornerRadius="6" Padding="16">
+            <StackPanel>
+                <TextBlock x:Name="HeaderTitleText" FontSize="16" FontWeight="Bold" Margin="0,0,0,12" />
+
+                <TextBlock Text="اسم الاستراحة:" FontWeight="SemiBold" Margin="0,0,0,4" />
+                <TextBox x:Name="DisplayNameBox" Style="{StaticResource ExplorerInputStyle}" Margin="0,0,0,10" />
+
+                <TextBlock Text="عنوان الخادم أو البوابة (URL):" FontWeight="SemiBold" Margin="0,0,0,4" />
+                <TextBox x:Name="BaseUrlBox" Style="{StaticResource ExplorerInputStyle}" FlowDirection="LeftToRight" Margin="0,0,0,10" />
+
+                <Grid Margin="0,0,0,10">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="12" />
+                        <ColumnDefinition Width="*" />
+                    </Grid.ColumnDefinitions>
+                    <StackPanel Grid.Column="0">
+                        <TextBlock Text="نوع الاتصال:" FontWeight="SemiBold" Margin="0,0,0,4" />
+                        <ComboBox x:Name="KindComboBox" Padding="8,5" />
+                    </StackPanel>
+                    <StackPanel Grid.Column="2">
+                        <TextBlock Text="طريقة تسجيل الدخول:" FontWeight="SemiBold" Margin="0,0,0,4" />
+                        <ComboBox x:Name="AuthModeComboBox" Padding="8,5" SelectionChanged="AuthModeComboBox_SelectionChanged" />
+                    </StackPanel>
+                </Grid>
+
+                <TextBlock Text="اسم المستخدم (عند الحاجة):" FontWeight="SemiBold" Margin="0,0,0,4" />
+                <TextBox x:Name="UsernameBox" Style="{StaticResource ExplorerInputStyle}" Margin="0,0,0,10" />
+
+                <TextBlock x:Name="SecretLabelText" Text="كلمة المرور أو رمز الوصول (يُشفّر محلياً عبر Windows DPAPI):" FontWeight="SemiBold" Margin="0,0,0,4" />
+                <PasswordBox x:Name="SecretPasswordBox" Padding="8,6" BorderBrush="{StaticResource BorderHairlineBrush}" BorderThickness="1" Margin="0,0,0,6" />
+                <TextBlock Text="لا يتم حفظ أي كلمات مرور أو رموز داخل ملفات المشروع؛ تُشفّر بياناتك محلياً فقط لحساب Windows الحالي."
+                           FontSize="11.5" Foreground="{StaticResource TextMutedBrush}" TextWrapping="Wrap" Margin="0,0,0,10" />
+
+                <CheckBox x:Name="RememberCheckBox" Content="حفظ جلسة الدخول مشفّرة على هذا الجهاز" IsChecked="True" Margin="0,0,0,12" />
+
+                <Border x:Name="ResultBorder" Background="#F8FAFC" BorderBrush="{StaticResource BorderHairlineBrush}" BorderThickness="1" CornerRadius="4" Padding="10" Visibility="Collapsed">
+                    <TextBlock x:Name="ResultMessageText" TextWrapping="Wrap" FontSize="12.5" />
+                </Border>
+            </StackPanel>
+        </Border>
+
+        <DockPanel Grid.Row="1" Margin="0,14,0,0">
+            <StackPanel DockPanel.Dock="Left" Orientation="Horizontal">
+                <Button x:Name="TestButton" Content="اختبار الاتصال" Style="{StaticResource ToolbarButtonStyle}" Margin="0,0,8,0" Click="TestConnection_Click" />
+                <Button Content="مسح الجلسة المحفوظة" Style="{StaticResource ToolbarButtonStyle}" Click="ClearCredentials_Click" />
+            </StackPanel>
+            <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+                <Button Content="إلغاء" Style="{StaticResource ToolbarButtonStyle}" Margin="0,0,8,0" Click="Cancel_Click" />
+                <Button x:Name="SaveButton" Content="تسجيل الدخول وحفظ" Style="{StaticResource PrimaryButtonStyle}" Click="SignInAndSave_Click" />
+            </StackPanel>
+        </DockPanel>
+    </Grid>
+</Window>

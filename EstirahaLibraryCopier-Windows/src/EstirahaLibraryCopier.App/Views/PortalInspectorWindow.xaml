@@ -1,0 +1,92 @@
+<Window x:Class="EstirahaLibraryCopier.App.Views.PortalInspectorWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:wv2="clr-namespace:Microsoft.Web.WebView2.Wpf;assembly=Microsoft.Web.WebView2.Wpf"
+        Title="فحص البوابة والمتصفح المدمج (الاستراحة الثانية)"
+        Width="1120"
+        Height="740"
+        FlowDirection="RightToLeft"
+        FontFamily="Segoe UI"
+        FontSize="13"
+        Background="{StaticResource WindowBgBrush}"
+        WindowStartupLocation="CenterOwner">
+
+    <Grid Margin="14">
+        <TabControl>
+            <!-- Tab 1: Safe HTTP Portal Diagnostic Inspector -->
+            <TabItem Header="فحص البوابة (تشخيص آمن)">
+                <Grid Margin="12">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="*" />
+                        <RowDefinition Height="Auto" />
+                    </Grid.RowDefinitions>
+
+                    <TextBlock Grid.Row="0"
+                               Text="يفحص هذا الأداة عنوان البوابة من جهازك على الشبكة المحلية (مثل http://30.10.10.10/) لمعرفة نوع الخادم، آلية تسجيل الدخول، وهل يعرض فهرساً قياسياً أم بوابة ويب — دون اختراع API أو تجاوز أي صلاحيات."
+                               TextWrapping="Wrap"
+                               Foreground="{StaticResource TextMutedBrush}"
+                               Margin="0,0,0,10" />
+
+                    <DockPanel Grid.Row="1" Margin="0,0,0,10">
+                        <Button DockPanel.Dock="Right" x:Name="RunInspectButton" Content="بدء الفحص" Style="{StaticResource PrimaryButtonStyle}" Margin="8,0,0,0" Click="RunInspect_Click" />
+                        <TextBox x:Name="InspectUrlBox" Style="{StaticResource ExplorerInputStyle}" FlowDirection="LeftToRight" />
+                    </DockPanel>
+
+                    <TextBox Grid.Row="2"
+                             x:Name="ReportTextBox"
+                             IsReadOnly="True"
+                             AcceptsReturn="True"
+                             VerticalScrollBarVisibility="Auto"
+                             HorizontalScrollBarVisibility="Auto"
+                             FontFamily="Consolas"
+                             FontSize="12.5"
+                             Padding="10"
+                             BorderBrush="{StaticResource BorderHairlineBrush}"
+                             BorderThickness="1"
+                             Background="White" />
+
+                    <StackPanel Grid.Row="3" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,10,0,0">
+                        <Button Content="نسخ التقرير الآمن" Style="{StaticResource ToolbarButtonStyle}" Margin="0,0,8,0" Click="CopyReport_Click" />
+                        <Button Content="حفظ التقرير كملف نصي" Style="{StaticResource ToolbarButtonStyle}" Click="SaveReport_Click" />
+                    </StackPanel>
+                </Grid>
+            </TabItem>
+
+            <!-- Tab 2: Integrated Authorized Portal Browser (WebView2) -->
+            <TabItem Header="متصفح البوابة المدمج (WebView2)">
+                <Grid Margin="10">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="*" />
+                    </Grid.RowDefinitions>
+
+                    <DockPanel Grid.Row="0" Margin="0,0,0,8">
+                        <StackPanel DockPanel.Dock="Left" Orientation="Horizontal">
+                            <Button Content="رجوع" Style="{StaticResource ToolbarButtonStyle}" Margin="0,0,6,0" Click="WebBack_Click" />
+                            <Button Content="تحديث" Style="{StaticResource ToolbarButtonStyle}" Margin="0,0,6,0" Click="WebReload_Click" />
+                            <Button Content="استيراد جلسة الدخول للمستكشف" Style="{StaticResource PrimaryButtonStyle}" Margin="0,0,8,0" Click="ImportSessionCookies_Click" />
+                        </StackPanel>
+
+                        <Button DockPanel.Dock="Right" Content="انتقال" Style="{StaticResource ToolbarButtonStyle}" Margin="6,0,0,0" Click="WebNavigate_Click" />
+                        <TextBox x:Name="WebUrlBox" Style="{StaticResource ExplorerInputStyle}" FlowDirection="LeftToRight" />
+                    </DockPanel>
+
+                    <TextBlock Grid.Row="1"
+                               x:Name="WebStatusText"
+                               Text="سجّل الدخول بحسابك بشكل طبيعي داخل البوابة. أي تنزيل مصرح به تنقر عليه سيُحوَّل تلقائياً إلى مدير التنزيلات الدفعية بالبرنامج مع دعم الاستكمال واختيار القرص الخارجي."
+                               FontSize="12"
+                               Foreground="{StaticResource TextMutedBrush}"
+                               TextWrapping="Wrap"
+                               Margin="0,0,0,8" />
+
+                    <Border Grid.Row="2" BorderBrush="{StaticResource BorderHairlineBrush}" BorderThickness="1">
+                        <wv2:WebView2 x:Name="PortalWebView" />
+                    </Border>
+                </Grid>
+            </TabItem>
+        </TabControl>
+    </Grid>
+</Window>

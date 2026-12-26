@@ -1,0 +1,6 @@
+{
+  "name": "EstirahaLibraryCopier-Windows",
+  "description": "برنامج سطح مكتب Windows (C# / .NET 8 / WPF) بواجهة عربية RTL للاتصال باستراحة الهامور والاستراحة الثانية وتنزيل الأفلام والمسلسلات دفعة واحدة.",
+  "requestFramePermissions": [],
+  "majorCapabilities": []
+}

@@ -1,0 +1,74 @@
+name: Build EstirahaLibraryCopier-Windows EXE
+
+on:
+  push:
+    branches: [ main, master ]
+    paths:
+      - 'EstirahaLibraryCopier-Windows/**'
+      - '.github/workflows/build-windows-exe.yml'
+  pull_request:
+    branches: [ main, master ]
+    paths:
+      - 'EstirahaLibraryCopier-Windows/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-publish-windows-exe:
+    name: Build & Publish win-x64 Single-File EXE
+    runs-on: windows-latest
+
+    defaults:
+      run:
+        working-directory: EstirahaLibraryCopier-Windows
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 8 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Restore dependencies
+        run: dotnet restore EstirahaLibraryCopier.sln
+
+      - name: Build solution (Release)
+        run: dotnet build EstirahaLibraryCopier.sln --configuration Release --no-restore
+
+      - name: Run unit tests
+        run: dotnet test tests/EstirahaLibraryCopier.Core.Tests/EstirahaLibraryCopier.Core.Tests.csproj --configuration Release --no-build --verbosity normal
+
+      - name: Publish Single-File Self-Contained win-x64 EXE
+        run: >
+          dotnet publish src/EstirahaLibraryCopier.App/EstirahaLibraryCopier.App.csproj
+          --configuration Release
+          --runtime win-x64
+          --self-contained true
+          -p:PublishSingleFile=true
+          -p:IncludeNativeLibrariesForSelfExtract=true
+          -p:EnableCompressionInSingleFile=true
+          -p:DebugType=None
+          -p:DebugSymbols=false
+          --output publish/win-x64
+
+      - name: Verify EXE artifact exists
+        shell: pwsh
+        run: |
+          $exePath = "publish/win-x64/EstirahaLibraryCopier.exe"
+          if (-not (Test-Path $exePath)) {
+            Write-Error "Expected EXE not found at $exePath"
+            exit 1
+          }
+          $file = Get-Item $exePath
+          Write-Host "Built $($file.Name) ($([math]::Round($file.Length / 1MB, 2)) MB)"
+
+      - name: Upload EstirahaLibraryCopier-win-x64-EXE Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: EstirahaLibraryCopier-win-x64-EXE
+          path: EstirahaLibraryCopier-Windows/publish/win-x64/EstirahaLibraryCopier.exe
+          retention-days: 30
