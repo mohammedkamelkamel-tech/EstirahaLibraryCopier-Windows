@@ -136,7 +136,7 @@ public sealed partial class LibraryBatchExpansionService
                     item,
                     currentMirrorPath: item.IsContainer
                         ? PathSanitizer.SanitizeFileName(item.Name, "Folder")
-                        : string.Empty,
+                        : item.RelativeFolderPath,
                     depth: 0,
                     visitedContainers,
                     seenFileKeys,

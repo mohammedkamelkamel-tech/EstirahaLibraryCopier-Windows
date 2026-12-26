@@ -20,15 +20,19 @@ public sealed record ConcurrencyOption(int Value, string Label)
     public override string ToString() => Label;
 }
 
+public sealed record BreadcrumbButtonItem(int Index, string Title, bool IsLast);
+
 public sealed class MainViewModel : ObservableObject, IDisposable
 {
     private readonly SettingsStore _settingsStore;
+    private readonly AppHealthGuard _healthGuard;
     private readonly HttpClient _apiHttpClient;
     private readonly HttpClient _downloadHttpClient;
     private readonly EmbyConnector _embyConnector;
     private readonly HttpPortalConnector _portalConnector;
     private readonly PortalInspectorService _portalInspector;
     private readonly LibraryBatchExpansionService _expansionService;
+    private readonly HierarchicalLibraryNavigator _explorerNavigator;
     private readonly ResumableDownloadManager _downloadManager;
     private readonly Dispatcher _dispatcher;
 
@@ -38,21 +42,32 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     private readonly Dictionary<string, string> _currentEmbyParentIdByProfile = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, List<MediaItemViewModel>> _detectedItemsByProfile = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, (EstirahaProfile Profile, MediaItem Item)> _crossProfileSelections = new(StringComparer.OrdinalIgnoreCase);
+    private readonly List<MediaItemViewModel> _allCurrentExplorerItems = [];
+    private readonly List<string> _logBuffer = [];
 
     private AppSettings _settings;
     private EstirahaProfile _activeProfile;
     private bool _isBusy;
     private string _busyMessage = "جاري تجهيز ملفات التنزيل...";
-    private string _statusMessage = "تصفّح الاستراحة بحرية داخل المتصفح المدمج، وحدّد أي مسلسل أو مجلد بمربعات التحديد ثم اضغط تنزيل.";
+    private string _statusMessage = "تصفّح الاستراحة داخل المتصفح المدمج أو استخدم مستعرض المكتبة المتدرج لتحديد الملفات والمجلدات.";
     private string _currentAddressBarUrl = string.Empty;
     private string _activeSessionStatusText = "في انتظار تسجيل الدخول داخل المتصفح المدمج";
     private bool _showInPageOverlay = true;
     private string _destinationDirectory = string.Empty;
-    private string _freeSpaceText = string.Empty;
+    private string _freeSpaceText = "جاري فحص القرص...";
     private bool _createSubfoldersBySeries = true;
     private bool _skipExistingCompletedFiles = true;
     private ConcurrencyOption _selectedConcurrency;
 
+    // Hierarchical Explorer state
+    private bool _isExplorerLoading;
+    private string _explorerDepthLabel = "المستوى 1: الأقسام الرئيسية";
+    private string _explorerStatusText = "اضغط «تحميل المكتبة» أو سجّل الدخول في المتصفح المدمج لعرض جميع المستويات.";
+    private string _explorerFilterText = string.Empty;
+    private bool _canExplorerGoBack;
+    private int _selectedRightPaneTabIndex; // 0 = Hierarchical Explorer, 1 = Browser Page Items
+
+    // Overall download progress state
     private double _overallProgressPercentage;
     private string _overallProgressText = "0.0%";
     private string _overallFilesSummaryText = "قائمة الانتظار فارغة";
@@ -62,13 +77,19 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     private int _errorLogCount;
 
     private CancellationTokenSource? _expansionCts;
+    private CancellationTokenSource? _explorerCts;
+    private CancellationTokenSource? _freeSpaceCts;
     private bool _suppressSelectionNotification;
 
     public event Action<string, string, bool>? SyncItemSelectionToWebView;
+    public event Action<EstirahaProfile>? ActiveProfileChanged;
 
-    public MainViewModel(Dispatcher dispatcher)
+    public MainViewModel(Dispatcher dispatcher, AppHealthGuard healthGuard)
     {
         _dispatcher = dispatcher;
+        _healthGuard = healthGuard;
+        _healthGuard.LogWritten += OnHealthGuardLogWritten;
+
         _settingsStore = new SettingsStore(
             SettingsStore.GetDefaultSettingsPath(),
             new WindowsDpapiSecretProtector());
@@ -80,7 +101,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         };
         _apiHttpClient = new HttpClient(apiHandler)
         {
-            Timeout = TimeSpan.FromSeconds(45)
+            Timeout = TimeSpan.FromSeconds(30)
         };
 
         var inspectorHandler = new HttpClientHandler
@@ -90,7 +111,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         };
         var inspectorClient = new HttpClient(inspectorHandler)
         {
-            Timeout = TimeSpan.FromSeconds(25)
+            Timeout = TimeSpan.FromSeconds(20)
         };
 
         var downloadHandler = new HttpClientHandler
@@ -107,6 +128,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         _portalConnector = new HttpPortalConnector(_apiHttpClient);
         _portalInspector = new PortalInspectorService(inspectorClient);
         _expansionService = new LibraryBatchExpansionService();
+        _explorerNavigator = new HierarchicalLibraryNavigator();
 
         _settings = _settingsStore.Load();
         _downloadManager = new ResumableDownloadManager(_downloadHttpClient, _settings.MaxConcurrentDownloads);
@@ -136,23 +158,39 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         _destinationDirectory = _settings.DefaultDownloadDirectory;
         _createSubfoldersBySeries = _settings.CreateSubfoldersBySeries;
         _skipExistingCompletedFiles = _settings.SkipExistingCompletedFiles;
-        UpdateFreeSpaceText();
 
+        ExplorerItems = new ObservableCollection<MediaItemViewModel>();
+        ExplorerBreadcrumbs = new ObservableCollection<BreadcrumbButtonItem>
+        {
+            new(0, "الأقسام الرئيسية", true)
+        };
         DetectedPageItems = new ObservableCollection<MediaItemViewModel>();
         Downloads = new ObservableCollection<DownloadTaskViewModel>();
 
         SwitchToAlHamoorCommand = new RelayCommand(() => ActiveProfile = AlHamoorProfile);
         SwitchToSecondPortalCommand = new RelayCommand(() => ActiveProfile = SecondPortalProfile);
 
+        // Hierarchical Explorer commands (all non-blocking async!)
+        ExplorerLoadRootCommand = new AsyncRelayCommand(() => LoadExplorerRootAsync(ActiveProfile));
+        ExplorerGoBackCommand = new AsyncRelayCommand(() => NavigateExplorerBackAsync(ActiveProfile), () => CanExplorerGoBack);
+        ExplorerRefreshCommand = new AsyncRelayCommand(() => RefreshExplorerCurrentAsync(ActiveProfile));
+        ExplorerOpenFolderCommand = new AsyncRelayCommand(p => p is MediaItemViewModel vm ? OpenExplorerFolderAsync(vm) : Task.CompletedTask);
+        ExplorerBreadcrumbClickCommand = new AsyncRelayCommand(p => p is BreadcrumbButtonItem b ? NavigateExplorerToBreadcrumbAsync(b.Index) : Task.CompletedTask);
+
+        // Selection & Copy commands
         SelectCurrentFolderCommand = new RelayCommand(SelectCurrentOpenFolderForActiveProfile);
-        SelectAllCommand = new RelayCommand(SelectAllDetectedInActivePage);
+        SelectAllCommand = new RelayCommand(SelectAllVisibleInActivePane);
         ClearSelectionCommand = new RelayCommand(ClearAllSelections);
 
-        CopySeriesAndEpisodesCommand = new AsyncRelayCommand(CopySeriesAndEpisodesAsync, () => SelectedCount > 0);
-        CopyFolderCompleteCommand = new AsyncRelayCommand(CopyFolderCompleteAsync, () => SelectedCount > 0);
+        CopySeriesAndEpisodesCommand = new AsyncRelayCommand(CopySeriesAndEpisodesAsync, CanExecuteSeriesCopy);
+        CopyFolderCompleteCommand = new AsyncRelayCommand(CopyFolderCompleteAsync, CanExecuteFolderCopy);
         DownloadSelectedCommand = new AsyncRelayCommand(DownloadSelectedAutoAsync, () => SelectedCount > 0);
 
-        CancelExpansionCommand = new RelayCommand(() => _expansionCts?.Cancel());
+        CancelExpansionCommand = new RelayCommand(() =>
+        {
+            _expansionCts?.Cancel();
+            _explorerCts?.Cancel();
+        });
         BrowseDestinationCommand = new RelayCommand(BrowseDestinationFolder);
         OpenDestinationFolderCommand = new RelayCommand(OpenDestinationFolder);
         PauseDownloadCommand = new RelayCommand(p => { if (p is DownloadTaskViewModel vm) _downloadManager.Pause(vm.Id); });
@@ -165,18 +203,29 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         ClearCompletedDownloadsCommand = new RelayCommand(ClearCompletedDownloads);
         CopyDownloadLogCommand = new RelayCommand(CopyDownloadLog);
         ClearDownloadLogCommand = new RelayCommand(ClearDownloadLog);
+        OpenLogFileCommand = new RelayCommand(OpenLogFile);
 
         RefreshActiveSessionStatus();
+        // Run DriveInfo disk-space check asynchronously off UI thread (never stalls startup!)
+        _ = UpdateFreeSpaceTextAsync();
+
+        if (_healthGuard.RecoveredFromUncleanExit)
+        {
+            StatusMessage = "تمت استعادة البرنامج بأمان بعد إغلاق غير متوقع سابق (دون استعادة جلسة تالفة).";
+        }
     }
 
     public EstirahaProfile AlHamoorProfile { get; }
     public EstirahaProfile SecondPortalProfile { get; }
     public ObservableCollection<EstirahaProfile> Profiles { get; }
+    public ObservableCollection<MediaItemViewModel> ExplorerItems { get; }
+    public ObservableCollection<BreadcrumbButtonItem> ExplorerBreadcrumbs { get; }
     public ObservableCollection<MediaItemViewModel> DetectedPageItems { get; }
     public ObservableCollection<DownloadTaskViewModel> Downloads { get; }
     public IReadOnlyList<ConcurrencyOption> ConcurrencyOptions { get; }
 
     public SettingsStore SettingsStore => _settingsStore;
+    public AppHealthGuard HealthGuard => _healthGuard;
     public PortalInspectorService PortalInspector => _portalInspector;
     public EmbyConnector EmbyConnector => _embyConnector;
     public HttpPortalConnector PortalConnector => _portalConnector;
@@ -191,7 +240,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
 
             SetProperty(ref _activeProfile, value);
             _settings.ActiveProfileId = value.Id;
-            _settingsStore.Save(_settings);
+            SaveSettingsInBackground();
 
             OnPropertyChanged(nameof(IsAlHamoorTabActive));
             OnPropertyChanged(nameof(IsSecondPortalTabActive));
@@ -200,13 +249,27 @@ public sealed class MainViewModel : ObservableObject, IDisposable
                 : value.BaseUrl;
 
             RefreshDetectedItemsView();
+            ApplyExplorerSnapshot(_explorerNavigator.GetCachedSnapshot(value), value);
             RefreshActiveSessionStatus();
             UpdateSelectionSummary();
+            ActiveProfileChanged?.Invoke(value);
+
+            // Auto-load Level 1 if explorer hasn't been populated for this profile yet and we have a session (or Portal)
+            if (_allCurrentExplorerItems.Count == 0 && CanAutoLoadExplorer(value))
+            {
+                _ = LoadExplorerRootAsync(value);
+            }
         }
     }
 
     public bool IsAlHamoorTabActive => ActiveProfile.Id == AlHamoorProfile.Id;
     public bool IsSecondPortalTabActive => ActiveProfile.Id == SecondPortalProfile.Id;
+
+    public int SelectedRightPaneTabIndex
+    {
+        get => _selectedRightPaneTabIndex;
+        set => SetProperty(ref _selectedRightPaneTabIndex, value);
+    }
 
     public string CurrentAddressBarUrl
     {
@@ -224,6 +287,44 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     {
         get => _showInPageOverlay;
         set => SetProperty(ref _showInPageOverlay, value);
+    }
+
+    public bool IsExplorerLoading
+    {
+        get => _isExplorerLoading;
+        private set => SetProperty(ref _isExplorerLoading, value);
+    }
+
+    public string ExplorerDepthLabel
+    {
+        get => _explorerDepthLabel;
+        private set => SetProperty(ref _explorerDepthLabel, value);
+    }
+
+    public string ExplorerStatusText
+    {
+        get => _explorerStatusText;
+        private set => SetProperty(ref _explorerStatusText, value);
+    }
+
+    public string ExplorerFilterText
+    {
+        get => _explorerFilterText;
+        set
+        {
+            if (SetProperty(ref _explorerFilterText, value))
+                ApplyExplorerFilter();
+        }
+    }
+
+    public bool CanExplorerGoBack
+    {
+        get => _canExplorerGoBack;
+        private set
+        {
+            if (SetProperty(ref _canExplorerGoBack, value))
+                ExplorerGoBackCommand.RaiseCanExecuteChanged();
+        }
     }
 
     public bool IsBusy
@@ -252,8 +353,8 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             if (SetProperty(ref _destinationDirectory, value))
             {
                 _settings.DefaultDownloadDirectory = value;
-                _settingsStore.Save(_settings);
-                UpdateFreeSpaceText();
+                SaveSettingsInBackground();
+                _ = UpdateFreeSpaceTextAsync();
             }
         }
     }
@@ -272,7 +373,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             if (SetProperty(ref _createSubfoldersBySeries, value))
             {
                 _settings.CreateSubfoldersBySeries = value;
-                _settingsStore.Save(_settings);
+                SaveSettingsInBackground();
             }
         }
     }
@@ -285,7 +386,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             if (SetProperty(ref _skipExistingCompletedFiles, value))
             {
                 _settings.SkipExistingCompletedFiles = value;
-                _settingsStore.Save(_settings);
+                SaveSettingsInBackground();
             }
         }
     }
@@ -300,7 +401,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
 
             SetProperty(ref _selectedConcurrency, value);
             _settings.MaxConcurrentDownloads = value.Value;
-            _settingsStore.Save(_settings);
+            SaveSettingsInBackground();
             _downloadManager.SetMaxConcurrentDownloads(value.Value);
             StatusMessage = value.Value == 1
                 ? "تم ضبط التنزيل على الوضع التتابعي (ملف واحد في كل مرة)."
@@ -346,7 +447,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         {
             if (_crossProfileSelections.Count == 0)
             {
-                return $"العناصر المكتشفة في الصفحة الحالية: {DetectedPageItems.Count}";
+                return $"عناصر المستعرض: {ExplorerItems.Count} · عناصر المتصفح: {DetectedPageItems.Count}";
             }
 
             var byProfile = _crossProfileSelections.Values
@@ -364,8 +465,8 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         : "نسخ المسلسل وحلقاته";
 
     public string CopyFolderButtonLabel => SelectedCount > 0
-        ? $"نسخ المجلد بالكامل ({SelectedCount})"
-        : "نسخ المجلد بالكامل";
+        ? $"تنزيل المجلد بالكامل ({SelectedCount})"
+        : "تنزيل المجلد بالكامل";
 
     public string DownloadSelectedButtonLabel => SelectedCount > 0
         ? $"تنزيل المحدد ({SelectedCount})"
@@ -383,6 +484,11 @@ public sealed class MainViewModel : ObservableObject, IDisposable
 
     public RelayCommand SwitchToAlHamoorCommand { get; }
     public RelayCommand SwitchToSecondPortalCommand { get; }
+    public AsyncRelayCommand ExplorerLoadRootCommand { get; }
+    public AsyncRelayCommand ExplorerGoBackCommand { get; }
+    public AsyncRelayCommand ExplorerRefreshCommand { get; }
+    public AsyncRelayCommand ExplorerOpenFolderCommand { get; }
+    public AsyncRelayCommand ExplorerBreadcrumbClickCommand { get; }
     public RelayCommand SelectCurrentFolderCommand { get; }
     public RelayCommand SelectAllCommand { get; }
     public RelayCommand ClearSelectionCommand { get; }
@@ -402,6 +508,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     public RelayCommand ClearCompletedDownloadsCommand { get; }
     public RelayCommand CopyDownloadLogCommand { get; }
     public RelayCommand ClearDownloadLogCommand { get; }
+    public RelayCommand OpenLogFileCommand { get; }
 
     public IEstirahaConnector GetConnector(EstirahaProfile profile) =>
         profile.Kind == EstirahaKind.EmbyServer ? _embyConnector : _portalConnector;
@@ -422,18 +529,22 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             _settingsStore.SetProfileSecret(profile, newSecretOrNull);
         }
 
-        _settingsStore.Save(_settings);
+        SaveSettingsInBackground();
         RefreshActiveSessionStatus();
+        if (CanAutoLoadExplorer(profile))
+        {
+            _ = LoadExplorerRootAsync(profile);
+        }
     }
 
-    /// <summary>
-    /// Automatically captures the user's already-logged-in Emby WebView session (UserId + AccessToken)
-    /// so the user never needs to sign in twice.
-    /// </summary>
     public void UpdateLiveEmbySession(EstirahaProfile profile, string userId, string accessToken, string? deviceId = null)
     {
         if (string.IsNullOrWhiteSpace(userId) || string.IsNullOrWhiteSpace(accessToken))
             return;
+
+        bool changed = !string.Equals(profile.UserId, userId, StringComparison.Ordinal) ||
+                       !_liveSecretsByProfile.TryGetValue(profile.Id, out var prev) ||
+                       !string.Equals(prev, accessToken, StringComparison.Ordinal);
 
         profile.UserId = userId;
         if (!string.IsNullOrWhiteSpace(deviceId))
@@ -441,35 +552,45 @@ public sealed class MainViewModel : ObservableObject, IDisposable
 
         _liveSecretsByProfile[profile.Id] = accessToken;
 
-        if (profile.RememberCredentials)
+        if (profile.RememberCredentials && changed)
         {
             _settingsStore.SetProfileSecret(profile, accessToken);
-            _settingsStore.Save(_settings);
+            SaveSettingsInBackground();
         }
 
         RefreshActiveSessionStatus();
-        AppendDiagnosticLog("INFO", profile.DisplayName, $"تم ربط جلسة Emby المصرح بها تلقائياً (UserId: {userId}).");
-        StatusMessage = $"تم التعرف تلقائياً على جلسة تسجيل الدخول في {profile.DisplayName} — يمكنك التحديد والتنزيل مباشرة.";
+
+        if (changed)
+        {
+            _healthGuard.Log("INFO", profile.DisplayName, $"تم ربط جلسة Emby المصرح بها تلقائياً (UserId: {userId}).");
+            StatusMessage = $"تم ربط جلسة {profile.DisplayName} تلقائياً — جاري تحميل مستعرض المكتبة المتدرج...";
+            _ = LoadExplorerRootAsync(profile);
+        }
     }
 
-    /// <summary>
-    /// Automatically syncs live authorized cookies from WebView2 for Estiraha 2 (or cookie-authenticated portals).
-    /// </summary>
     public void UpdateLivePortalCookies(EstirahaProfile profile, string cookieHeader)
     {
         if (profile.Kind != EstirahaKind.WebPortal || string.IsNullOrWhiteSpace(cookieHeader))
             return;
 
+        bool changed = !_liveSecretsByProfile.TryGetValue(profile.Id, out var prev) ||
+                       !string.Equals(prev, cookieHeader, StringComparison.Ordinal);
+
         _liveSecretsByProfile[profile.Id] = cookieHeader;
         profile.AuthMode = AuthMode.BrowserSessionCookies;
 
-        if (profile.RememberCredentials)
+        if (profile.RememberCredentials && changed)
         {
             _settingsStore.SetProfileSecret(profile, cookieHeader);
-            _settingsStore.Save(_settings);
+            SaveSettingsInBackground();
         }
 
         RefreshActiveSessionStatus();
+
+        if (changed && profile.Id == ActiveProfile.Id && _allCurrentExplorerItems.Count == 0)
+        {
+            _ = LoadExplorerRootAsync(profile);
+        }
     }
 
     public void UpdateCurrentBrowserLocation(EstirahaProfile profile, string url, string title, string? embyParentId = null)
@@ -486,6 +607,287 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             CurrentAddressBarUrl = url;
         }
     }
+
+    // =========================================================================
+    // Multi-Level Hierarchical Library & Folder Explorer (100% Async / Non-blocking)
+    // =========================================================================
+
+    public async Task LoadExplorerRootAsync(EstirahaProfile profile)
+    {
+        var cts = ResetExplorerCts();
+        if (profile.Id == ActiveProfile.Id)
+        {
+            IsExplorerLoading = true;
+            ExplorerStatusText = $"جاري تحميل الأقسام الرئيسية من {profile.DisplayName}...";
+        }
+
+        try
+        {
+            var snapshot = await _explorerNavigator.LoadRootAsync(
+                profile,
+                GetConnector(profile),
+                GetProfileSecret(profile),
+                cts.Token);
+
+            if (!cts.IsCancellationRequested && profile.Id == ActiveProfile.Id)
+            {
+                ApplyExplorerSnapshot(snapshot, profile);
+                ExplorerStatusText = snapshot.Items.Count > 0
+                    ? $"تم تحميل {snapshot.Items.Count} قسماً — افتح أي قسم أو مجلد للتنقل في جميع المستويات."
+                    : "لا توجد عناصر متاحة في المستوى الرئيسي (تأكد من تسجيل الدخول داخل المتصفح المدمج).";
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            if (profile.Id == ActiveProfile.Id)
+                ExplorerStatusText = "انتهت مهلة تحميل المكتبة أو تم إلغاء الطلب.";
+            _healthGuard.Log("WARN", profile.DisplayName, "انتهت مهلة تحميل الأقسام الرئيسية في مستعرض المكتبة.");
+        }
+        catch (Exception ex)
+        {
+            if (profile.Id == ActiveProfile.Id)
+                ExplorerStatusText = $"تعذّر تحميل المكتبة: {ex.Message}";
+            _healthGuard.Log("ERROR", profile.DisplayName, $"خطأ في تحميل الأقسام الرئيسية: {ex.Message}");
+        }
+        finally
+        {
+            if (profile.Id == ActiveProfile.Id)
+                IsExplorerLoading = false;
+        }
+    }
+
+    public async Task OpenExplorerFolderAsync(MediaItemViewModel folderVm)
+    {
+        if (!folderVm.IsContainer)
+            return;
+
+        var profile = ActiveProfile;
+        var cts = ResetExplorerCts();
+        IsExplorerLoading = true;
+        ExplorerStatusText = $"جاري فتح «{folderVm.Name}»...";
+
+        try
+        {
+            var snapshot = await _explorerNavigator.OpenFolderAsync(
+                profile,
+                GetConnector(profile),
+                GetProfileSecret(profile),
+                folderVm.Model,
+                cts.Token);
+
+            if (!cts.IsCancellationRequested && profile.Id == ActiveProfile.Id)
+            {
+                ExplorerFilterText = string.Empty;
+                ApplyExplorerSnapshot(snapshot, profile);
+                ExplorerStatusText = snapshot.Items.Count > 0
+                    ? $"{snapshot.DepthDescriptionArabic} — {snapshot.Items.Count} عنصر داخل «{folderVm.Name}»."
+                    : $"المجلد «{folderVm.Name}» فارغ.";
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            ExplorerStatusText = $"انتهت مهلة فتح «{folderVm.Name}» أو تم إلغاء الطلب.";
+            _healthGuard.Log("WARN", profile.DisplayName, $"انتهت مهلة فتح المجلد ({folderVm.Name}).");
+        }
+        catch (Exception ex)
+        {
+            ExplorerStatusText = $"تعذّر فتح «{folderVm.Name}»: {ex.Message}";
+            _healthGuard.Log("ERROR", profile.DisplayName, $"تعذّر فتح المجلد ({folderVm.Name}): {ex.Message}");
+        }
+        finally
+        {
+            IsExplorerLoading = false;
+        }
+    }
+
+    public async Task NavigateExplorerBackAsync(EstirahaProfile profile)
+    {
+        var cts = ResetExplorerCts();
+        IsExplorerLoading = true;
+        ExplorerStatusText = "جاري الرجوع للمجلد السابق...";
+
+        try
+        {
+            var snapshot = await _explorerNavigator.NavigateBackAsync(
+                profile,
+                GetConnector(profile),
+                GetProfileSecret(profile),
+                cts.Token);
+
+            if (!cts.IsCancellationRequested && profile.Id == ActiveProfile.Id)
+            {
+                ExplorerFilterText = string.Empty;
+                ApplyExplorerSnapshot(snapshot, profile);
+                ExplorerStatusText = $"{snapshot.DepthDescriptionArabic} — {snapshot.Items.Count} عنصر.";
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            ExplorerStatusText = "انتهت مهلة الرجوع للمجلد السابق.";
+        }
+        catch (Exception ex)
+        {
+            ExplorerStatusText = $"تعذّر الرجوع: {ex.Message}";
+            _healthGuard.Log("ERROR", profile.DisplayName, $"خطأ أثناء الرجوع في المستعرض: {ex.Message}");
+        }
+        finally
+        {
+            IsExplorerLoading = false;
+        }
+    }
+
+    public async Task NavigateExplorerToBreadcrumbAsync(int breadcrumbIndex)
+    {
+        var profile = ActiveProfile;
+        var cts = ResetExplorerCts();
+        IsExplorerLoading = true;
+        ExplorerStatusText = "جاري الانتقال للمستوى المطلوب...";
+
+        try
+        {
+            var snapshot = await _explorerNavigator.NavigateToBreadcrumbAsync(
+                profile,
+                GetConnector(profile),
+                GetProfileSecret(profile),
+                breadcrumbIndex,
+                cts.Token);
+
+            if (!cts.IsCancellationRequested && profile.Id == ActiveProfile.Id)
+            {
+                ExplorerFilterText = string.Empty;
+                ApplyExplorerSnapshot(snapshot, profile);
+                ExplorerStatusText = $"{snapshot.DepthDescriptionArabic} — {snapshot.Items.Count} عنصر.";
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            ExplorerStatusText = "انتهت مهلة الانتقال للمسار.";
+        }
+        catch (Exception ex)
+        {
+            ExplorerStatusText = $"تعذّر الانتقال: {ex.Message}";
+            _healthGuard.Log("ERROR", profile.DisplayName, $"خطأ في الانتقال عبر المسار: {ex.Message}");
+        }
+        finally
+        {
+            IsExplorerLoading = false;
+        }
+    }
+
+    public async Task RefreshExplorerCurrentAsync(EstirahaProfile profile)
+    {
+        var cts = ResetExplorerCts();
+        IsExplorerLoading = true;
+        ExplorerStatusText = "جاري تحديث المحتويات...";
+
+        try
+        {
+            var snapshot = await _explorerNavigator.RefreshCurrentAsync(
+                profile,
+                GetConnector(profile),
+                GetProfileSecret(profile),
+                cts.Token);
+
+            if (!cts.IsCancellationRequested && profile.Id == ActiveProfile.Id)
+            {
+                ApplyExplorerSnapshot(snapshot, profile);
+                ExplorerStatusText = $"{snapshot.DepthDescriptionArabic} — تم تحديث {snapshot.Items.Count} عنصر.";
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            ExplorerStatusText = "انتهت مهلة التحديث.";
+        }
+        catch (Exception ex)
+        {
+            ExplorerStatusText = $"تعذّر التحديث: {ex.Message}";
+            _healthGuard.Log("ERROR", profile.DisplayName, $"خطأ في تحديث المستعرض: {ex.Message}");
+        }
+        finally
+        {
+            IsExplorerLoading = false;
+        }
+    }
+
+    private void ApplyExplorerSnapshot(ExplorerNavigationSnapshot snapshot, EstirahaProfile ownerProfile)
+    {
+        ExplorerDepthLabel = snapshot.DepthDescriptionArabic;
+        CanExplorerGoBack = snapshot.CanGoBack;
+
+        ExplorerBreadcrumbs.Clear();
+        for (int i = 0; i < snapshot.Breadcrumbs.Count; i++)
+        {
+            ExplorerBreadcrumbs.Add(new BreadcrumbButtonItem(
+                i,
+                snapshot.Breadcrumbs[i].Title,
+                i == snapshot.Breadcrumbs.Count - 1));
+        }
+
+        _allCurrentExplorerItems.Clear();
+        foreach (var item in snapshot.Items)
+        {
+            var vm = new MediaItemViewModel(item);
+            var key = BuildSelectionKey(ownerProfile.Id, item.Id);
+            vm.IsSelected = _crossProfileSelections.ContainsKey(key);
+
+            vm.PropertyChanged += (_, e) =>
+            {
+                if (_suppressSelectionNotification) return;
+                if (e.PropertyName == nameof(MediaItemViewModel.IsSelected))
+                {
+                    var itemKey = BuildSelectionKey(ownerProfile.Id, vm.Id);
+                    if (vm.IsSelected)
+                        _crossProfileSelections[itemKey] = (ownerProfile, vm.Model);
+                    else
+                        _crossProfileSelections.Remove(itemKey);
+
+                    SyncItemSelectionToWebView?.Invoke(ownerProfile.Id, vm.Id, vm.IsSelected);
+                    UpdateSelectionSummary();
+                }
+            };
+
+            _allCurrentExplorerItems.Add(vm);
+        }
+
+        ApplyExplorerFilter();
+        UpdateSelectionSummary();
+    }
+
+    private void ApplyExplorerFilter()
+    {
+        ExplorerItems.Clear();
+        var q = _explorerFilterText.Trim();
+        foreach (var vm in _allCurrentExplorerItems)
+        {
+            if (string.IsNullOrEmpty(q) ||
+                vm.Name.Contains(q, StringComparison.OrdinalIgnoreCase) ||
+                vm.TypeLabel.Contains(q, StringComparison.OrdinalIgnoreCase))
+            {
+                ExplorerItems.Add(vm);
+            }
+        }
+        OnPropertyChanged(nameof(SelectionSummaryText));
+    }
+
+    private CancellationTokenSource ResetExplorerCts()
+    {
+        _explorerCts?.Cancel();
+        _explorerCts?.Dispose();
+        _explorerCts = new CancellationTokenSource();
+        return _explorerCts;
+    }
+
+    private bool CanAutoLoadExplorer(EstirahaProfile profile)
+    {
+        if (profile.Kind == EstirahaKind.EmbyServer)
+            return !string.IsNullOrWhiteSpace(profile.UserId) && !string.IsNullOrWhiteSpace(GetProfileSecret(profile));
+
+        return true;
+    }
+
+    // =========================================================================
+    // WebView2 In-Page Bridge Synchronization
+    // =========================================================================
 
     public void SyncDetectedPageItemsFromWebView(
         EstirahaProfile profile,
@@ -550,21 +952,24 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         else
             _crossProfileSelections.Remove(key);
 
-        if (_detectedItemsByProfile.TryGetValue(profile.Id, out var list))
+        _suppressSelectionNotification = true;
+        try
         {
-            var match = list.FirstOrDefault(v => string.Equals(v.Id, mediaItem.Id, StringComparison.OrdinalIgnoreCase));
-            if (match is not null)
+            if (_detectedItemsByProfile.TryGetValue(profile.Id, out var list))
             {
-                _suppressSelectionNotification = true;
-                try
-                {
-                    match.IsSelected = isSelected;
-                }
-                finally
-                {
-                    _suppressSelectionNotification = false;
-                }
+                var match = list.FirstOrDefault(v => string.Equals(v.Id, mediaItem.Id, StringComparison.OrdinalIgnoreCase));
+                if (match is not null) match.IsSelected = isSelected;
             }
+
+            if (profile.Id == ActiveProfile.Id)
+            {
+                var expMatch = _allCurrentExplorerItems.FirstOrDefault(v => string.Equals(v.Id, mediaItem.Id, StringComparison.OrdinalIgnoreCase));
+                if (expMatch is not null) expMatch.IsSelected = isSelected;
+            }
+        }
+        finally
+        {
+            _suppressSelectionNotification = false;
         }
 
         UpdateSelectionSummary();
@@ -578,17 +983,22 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         foreach (var k in keys)
             _crossProfileSelections.Remove(k);
 
-        if (_detectedItemsByProfile.TryGetValue(profile.Id, out var list))
+        _suppressSelectionNotification = true;
+        try
         {
-            _suppressSelectionNotification = true;
-            try
+            if (_detectedItemsByProfile.TryGetValue(profile.Id, out var list))
             {
                 foreach (var vm in list) vm.IsSelected = false;
             }
-            finally
+
+            if (profile.Id == ActiveProfile.Id)
             {
-                _suppressSelectionNotification = false;
+                foreach (var vm in _allCurrentExplorerItems) vm.IsSelected = false;
             }
+        }
+        finally
+        {
+            _suppressSelectionNotification = false;
         }
 
         UpdateSelectionSummary();
@@ -597,6 +1007,16 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     public void SelectCurrentOpenFolderForActiveProfile()
     {
         var profile = ActiveProfile;
+        var openExplorerFolder = _explorerNavigator.GetCurrentOpenFolder(profile.Id);
+        if (SelectedRightPaneTabIndex == 0 && openExplorerFolder is not null)
+        {
+            var key = BuildSelectionKey(profile.Id, openExplorerFolder.Id);
+            _crossProfileSelections[key] = (profile, openExplorerFolder);
+            UpdateSelectionSummary();
+            StatusMessage = $"تم تحديد المجلد المفتوح في المستعرض: «{openExplorerFolder.Name}».";
+            return;
+        }
+
         var pageUrl = _currentPageUrlByProfile.TryGetValue(profile.Id, out var u) ? u : CurrentAddressBarUrl;
         var pageTitle = _currentPageTitleByProfile.TryGetValue(profile.Id, out var t) ? t : profile.DisplayName;
         var embyParentId = _currentEmbyParentIdByProfile.TryGetValue(profile.Id, out var p) ? p : string.Empty;
@@ -609,48 +1029,72 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         MediaItem folderItem;
         if (profile.Kind == EstirahaKind.EmbyServer)
         {
-            if (string.IsNullOrWhiteSpace(embyParentId))
+            var openExplorerFolder = _explorerNavigator.GetCurrentOpenFolder(profile.Id);
+            if (string.IsNullOrWhiteSpace(embyParentId) && openExplorerFolder is not null)
             {
-                StatusMessage = "افتح مجلداً أو مسلسلاً أو موسماً داخل Emby أولاً ثم اضغط «تحديد المجلد بالكامل».";
+                folderItem = openExplorerFolder;
+            }
+            else if (string.IsNullOrWhiteSpace(embyParentId))
+            {
+                StatusMessage = "افتح مجلداً أو مسلسلاً أو موسماً داخل Emby أو المستعرض المتدرج أولاً ثم اضغط «تحديد المجلد بالكامل».";
                 return;
             }
-
-            folderItem = new MediaItem
+            else
             {
-                Id = embyParentId,
-                ProfileId = profile.Id,
-                Name = string.IsNullOrWhiteSpace(pageTitle) ? embyParentId : pageTitle.Replace(" - Emby", "").Trim(),
-                ItemType = MediaItemType.Folder,
-                PermissionNote = "المجلد المفتوح حالياً في المتصفح"
-            };
+                folderItem = new MediaItem
+                {
+                    Id = embyParentId,
+                    ProfileId = profile.Id,
+                    Name = string.IsNullOrWhiteSpace(pageTitle) ? embyParentId : pageTitle.Replace(" - Emby", "").Trim(),
+                    ItemType = MediaItemType.Folder,
+                    PermissionNote = "المجلد المفتوح حالياً"
+                };
+            }
         }
         else
         {
-            if (string.IsNullOrWhiteSpace(pageUrl) || !Uri.TryCreate(pageUrl, UriKind.Absolute, out var uri))
+            var openExplorerFolder = _explorerNavigator.GetCurrentOpenFolder(profile.Id);
+            if (SelectedRightPaneTabIndex == 0 && openExplorerFolder is not null)
             {
-                StatusMessage = "افتح المجلد المطلوب داخل المتصفح أولاً.";
+                folderItem = openExplorerFolder;
+            }
+            else if (string.IsNullOrWhiteSpace(pageUrl) || !Uri.TryCreate(pageUrl, UriKind.Absolute, out var uri))
+            {
+                StatusMessage = "افتح المجلد المطلوب داخل المتصفح أو المستعرض أولاً.";
                 return;
             }
-
-            var folderName = Uri.UnescapeDataString(uri.AbsolutePath.TrimEnd('/').Split('/').LastOrDefault() ?? string.Empty);
-            if (string.IsNullOrWhiteSpace(folderName))
-                folderName = string.IsNullOrWhiteSpace(pageTitle) ? profile.DisplayName : pageTitle;
-
-            folderItem = new MediaItem
+            else
             {
-                Id = pageUrl,
-                ProfileId = profile.Id,
-                Name = folderName,
-                ItemType = MediaItemType.Folder,
-                PermissionNote = "المجلد المفتوح حالياً في المتصفح"
-            };
+                var folderName = Uri.UnescapeDataString(uri.AbsolutePath.TrimEnd('/').Split('/').LastOrDefault() ?? string.Empty);
+                if (string.IsNullOrWhiteSpace(folderName))
+                    folderName = string.IsNullOrWhiteSpace(pageTitle) ? profile.DisplayName : pageTitle;
+
+                folderItem = new MediaItem
+                {
+                    Id = pageUrl,
+                    ProfileId = profile.Id,
+                    Name = folderName,
+                    ItemType = MediaItemType.Folder,
+                    PermissionNote = "المجلد المفتوح حالياً"
+                };
+            }
         }
 
         var key = BuildSelectionKey(profile.Id, folderItem.Id);
         _crossProfileSelections[key] = (profile, folderItem);
         UpdateSelectionSummary();
-        StatusMessage = $"تم تحديد المجلد المفتوح بالكامل: «{folderItem.Name}». اضغط «نسخ المجلد بالكامل» أو «تنزيل المحدد».";
+        StatusMessage = $"تم تحديد المجلد المفتوح بالكامل: «{folderItem.Name}». اضغط «تنزيل المجلد بالكامل» أو «تنزيل المحدد».";
     }
+
+    // =========================================================================
+    // Unified Copy & Download Operations (Off UI Thread!)
+    // =========================================================================
+
+    private bool CanExecuteFolderCopy() =>
+        SelectedCount > 0 || _explorerNavigator.GetCurrentOpenFolder(ActiveProfile.Id) is not null;
+
+    private bool CanExecuteSeriesCopy() =>
+        SelectedCount > 0 || _explorerNavigator.GetCurrentOpenFolder(ActiveProfile.Id) is { ItemType: MediaItemType.Series or MediaItemType.Season };
 
     public async Task CopySingleItemFromWebViewAsync(
         EstirahaProfile profile,
@@ -675,16 +1119,44 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     private async Task CopySeriesAndEpisodesAsync()
     {
         var selections = BuildCrossProfileSelections();
-        if (selections.Count == 0) return;
+        if (selections.Count == 0)
+        {
+            var openFolder = _explorerNavigator.GetCurrentOpenFolder(ActiveProfile.Id);
+            if (openFolder is not null)
+            {
+                selections.Add(new CrossProfileSelectionItem
+                {
+                    Profile = ActiveProfile,
+                    Connector = GetConnector(ActiveProfile),
+                    UnprotectedSecret = GetProfileSecret(ActiveProfile),
+                    Item = openFolder
+                });
+            }
+        }
 
+        if (selections.Count == 0) return;
         await ExpandAndEnqueueMultiProfileAsync(selections, CopyOperationMode.SeriesAndEpisodes, clearSelectionAfter: true);
     }
 
     private async Task CopyFolderCompleteAsync()
     {
         var selections = BuildCrossProfileSelections();
-        if (selections.Count == 0) return;
+        if (selections.Count == 0)
+        {
+            var openFolder = _explorerNavigator.GetCurrentOpenFolder(ActiveProfile.Id);
+            if (openFolder is not null)
+            {
+                selections.Add(new CrossProfileSelectionItem
+                {
+                    Profile = ActiveProfile,
+                    Connector = GetConnector(ActiveProfile),
+                    UnprotectedSecret = GetProfileSecret(ActiveProfile),
+                    Item = openFolder
+                });
+            }
+        }
 
+        if (selections.Count == 0) return;
         await ExpandAndEnqueueMultiProfileAsync(selections, CopyOperationMode.FullFolderMirror, clearSelectionAfter: true);
     }
 
@@ -721,12 +1193,12 @@ public sealed class MainViewModel : ObservableObject, IDisposable
 
         _expansionCts?.Cancel();
         _expansionCts?.Dispose();
-        _expansionCts = new CancellationTokenSource();
+        _expansionCts = new CancellationTokenSource(TimeSpan.FromMinutes(10));
 
         var modeTitle = mode switch
         {
             CopyOperationMode.SeriesAndEpisodes => "نسخ المسلسل وحلقاته",
-            CopyOperationMode.FullFolderMirror => "نسخ المجلد بالكامل",
+            CopyOperationMode.FullFolderMirror => "تنزيل المجلد بالكامل",
             _ => "تنزيل المحدد"
         };
 
@@ -748,10 +1220,13 @@ public sealed class MainViewModel : ObservableObject, IDisposable
                 StatusMessage = p.MessageArabic;
             });
 
-            var expansion = await _expansionService.ExpandMultiProfileSelectionAsync(
-                selections,
-                mode,
-                progress,
+            // Execute recursive expansion completely off the UI thread!
+            var expansion = await Task.Run(
+                () => _expansionService.ExpandMultiProfileSelectionAsync(
+                    selections,
+                    mode,
+                    progress,
+                    _expansionCts.Token),
                 _expansionCts.Token);
 
             selectionDupCount = expansion.SkippedDuplicatesInSelection;
@@ -785,12 +1260,14 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         }
         catch (OperationCanceledException)
         {
-            StatusMessage = "تم إلغاء عملية التجهيز.";
+            StatusMessage = "تم إلغاء عملية التجهيز أو انتهت المهلة الزمنية.";
+            _healthGuard.Log("WARN", modeTitle, StatusMessage);
             return;
         }
         catch (Exception ex)
         {
             StatusMessage = $"حدث خطأ أثناء التجهيز: {ex.Message}";
+            _healthGuard.Log("ERROR", modeTitle, ex.Message);
             return;
         }
         finally
@@ -811,7 +1288,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         if (skippedReasons.Count > 0)
         {
             foreach (var reason in skippedReasons)
-                AppendDiagnosticLog("WARN", modeTitle, reason);
+                _healthGuard.Log("WARN", modeTitle, reason);
             summaryParts.Add($"لم يُسمح أو تعذّر جلب {skippedReasons.Count} عنصر ({skippedReasons[0]})");
         }
 
@@ -884,6 +1361,10 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     public void QueueDirectAuthorizedUrl(string url, string suggestedFileName, string? cookieHeader) =>
         QueueDirectAuthorizedUrl(ActiveProfile, url, suggestedFileName, cookieHeader);
 
+    // =========================================================================
+    // Selection & UI Helpers
+    // =========================================================================
+
     private void RefreshDetectedItemsView()
     {
         DetectedPageItems.Clear();
@@ -912,11 +1393,17 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         }
     }
 
-    private void SelectAllDetectedInActivePage()
+    private void SelectAllVisibleInActivePane()
     {
-        foreach (var item in DetectedPageItems)
+        if (SelectedRightPaneTabIndex == 0)
         {
-            item.IsSelected = true;
+            foreach (var item in ExplorerItems)
+                item.IsSelected = true;
+        }
+        else
+        {
+            foreach (var item in DetectedPageItems)
+                item.IsSelected = true;
         }
         UpdateSelectionSummary();
     }
@@ -932,6 +1419,8 @@ public sealed class MainViewModel : ObservableObject, IDisposable
                 foreach (var vm in list)
                     vm.IsSelected = false;
             }
+            foreach (var vm in _allCurrentExplorerItems)
+                vm.IsSelected = false;
         }
         finally
         {
@@ -976,11 +1465,21 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         if (string.IsNullOrWhiteSpace(DestinationDirectory))
             return;
 
-        Directory.CreateDirectory(DestinationDirectory);
-        Process.Start(new ProcessStartInfo
+        _ = Task.Run(() =>
         {
-            FileName = DestinationDirectory,
-            UseShellExecute = true
+            try
+            {
+                Directory.CreateDirectory(DestinationDirectory);
+                Process.Start(new ProcessStartInfo
+                {
+                    FileName = DestinationDirectory,
+                    UseShellExecute = true
+                });
+            }
+            catch (Exception ex)
+            {
+                _healthGuard.Log("ERROR", "OpenFolder", ex.Message);
+            }
         });
     }
 
@@ -989,17 +1488,50 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         if (param is not DownloadTaskViewModel vm)
             return;
 
-        var dir = Path.GetDirectoryName(vm.DestinationPath);
-        if (string.IsNullOrWhiteSpace(dir) || !Directory.Exists(dir))
-            return;
-
-        Process.Start(new ProcessStartInfo
+        _ = Task.Run(() =>
         {
-            FileName = "explorer.exe",
-            Arguments = File.Exists(vm.DestinationPath)
-                ? $"/select,\"{vm.DestinationPath}\""
-                : $"\"{dir}\"",
-            UseShellExecute = true
+            try
+            {
+                var dir = Path.GetDirectoryName(vm.DestinationPath);
+                if (string.IsNullOrWhiteSpace(dir) || !Directory.Exists(dir))
+                    return;
+
+                Process.Start(new ProcessStartInfo
+                {
+                    FileName = "explorer.exe",
+                    Arguments = File.Exists(vm.DestinationPath)
+                        ? $"/select,\"{vm.DestinationPath}\""
+                        : $"\"{dir}\"",
+                    UseShellExecute = true
+                });
+            }
+            catch (Exception ex)
+            {
+                _healthGuard.Log("ERROR", "OpenTaskFolder", ex.Message);
+            }
+        });
+    }
+
+    private void OpenLogFile()
+    {
+        _ = Task.Run(() =>
+        {
+            try
+            {
+                var logPath = _healthGuard.LogFilePath;
+                if (!File.Exists(logPath))
+                    _healthGuard.Log("INFO", "AppHealth", "تم فتح ملف السجل.");
+
+                Process.Start(new ProcessStartInfo
+                {
+                    FileName = logPath,
+                    UseShellExecute = true
+                });
+            }
+            catch (Exception ex)
+            {
+                _healthGuard.Log("ERROR", "OpenLogFile", ex.Message);
+            }
         });
     }
 
@@ -1049,29 +1581,24 @@ public sealed class MainViewModel : ObservableObject, IDisposable
 
     private void ClearDownloadLog()
     {
+        _logBuffer.Clear();
         DownloadLogText = string.Empty;
         _errorLogCount = 0;
         OnPropertyChanged(nameof(DiagnosticLogTabHeader));
     }
 
+    private void OnHealthGuardLogWritten(string level, string source, string sanitizedMessage)
+    {
+        var formatted = $"[{DateTimeOffset.Now:HH:mm:ss}] [{level}] {source} — {sanitizedMessage}";
+        _dispatcher.BeginInvoke(() => AppendLogLineOnUi(level, formatted));
+    }
+
     private void OnDownloadLogAdded(DownloadLogEntry entry)
     {
-        _dispatcher.BeginInvoke(() => AppendDiagnosticLogLine(entry.Level, entry.FormattedLine));
+        _healthGuard.Log(entry.Level, entry.Source, entry.Message);
     }
 
-    private void AppendDiagnosticLog(string level, string source, string message)
-    {
-        var entry = new DownloadLogEntry
-        {
-            Timestamp = DateTimeOffset.Now,
-            Level = level,
-            Source = source,
-            Message = message
-        };
-        _dispatcher.BeginInvoke(() => AppendDiagnosticLogLine(entry.Level, entry.FormattedLine));
-    }
-
-    private void AppendDiagnosticLogLine(string level, string formattedLine)
+    private void AppendLogLineOnUi(string level, string formattedLine)
     {
         if (string.Equals(level, "ERROR", StringComparison.OrdinalIgnoreCase))
         {
@@ -1079,15 +1606,11 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             OnPropertyChanged(nameof(DiagnosticLogTabHeader));
         }
 
-        var lines = string.IsNullOrEmpty(DownloadLogText)
-            ? new List<string>()
-            : DownloadLogText.Split(Environment.NewLine).ToList();
+        _logBuffer.Add(formattedLine);
+        if (_logBuffer.Count > 300)
+            _logBuffer.RemoveRange(0, _logBuffer.Count - 300);
 
-        lines.Add(formattedLine);
-        if (lines.Count > 300)
-            lines = lines.Skip(lines.Count - 300).ToList();
-
-        DownloadLogText = string.Join(Environment.NewLine, lines);
+        DownloadLogText = string.Join(Environment.NewLine, _logBuffer);
     }
 
     private void OnDownloadTaskUpdated(DownloadTaskRecord record)
@@ -1101,7 +1624,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
                 existing.UpdateFrom(record);
 
             if (record.Status == DownloadStatus.Completed)
-                UpdateFreeSpaceText();
+                _ = UpdateFreeSpaceTextAsync();
         });
     }
 
@@ -1141,43 +1664,70 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         });
     }
 
-    private void UpdateFreeSpaceText()
+    private void SaveSettingsInBackground()
     {
+        var snapshot = _settings;
+        _ = Task.Run(() =>
+        {
+            try
+            {
+                _settingsStore.Save(snapshot);
+            }
+            catch (Exception ex)
+            {
+                _healthGuard.Log("WARN", "SettingsStore", $"تعذّر حفظ الإعدادات: {ex.Message}");
+            }
+        });
+    }
+
+    /// <summary>
+    /// Checks free disk space asynchronously off the UI thread with a strict 2-second timeout
+    /// so unplugged USB drives or offline network paths can NEVER freeze the app on startup or runtime.
+    /// </summary>
+    private async Task UpdateFreeSpaceTextAsync()
+    {
+        _freeSpaceCts?.Cancel();
+        _freeSpaceCts?.Dispose();
+        _freeSpaceCts = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+        var token = _freeSpaceCts.Token;
+        var path = DestinationDirectory;
+
         try
         {
-            if (string.IsNullOrWhiteSpace(DestinationDirectory))
+            var result = await Task.Run(() =>
             {
-                FreeSpaceText = "لم يتم اختيار مجلد";
-                return;
-            }
+                if (string.IsNullOrWhiteSpace(path))
+                    return "لم يتم اختيار مجلد";
 
-            var root = Path.GetPathRoot(Path.GetFullPath(DestinationDirectory));
-            if (string.IsNullOrWhiteSpace(root))
-            {
-                FreeSpaceText = string.Empty;
-                return;
-            }
+                var root = Path.GetPathRoot(Path.GetFullPath(path));
+                if (string.IsNullOrWhiteSpace(root))
+                    return string.Empty;
 
-            var drive = new DriveInfo(root);
-            if (!drive.IsReady)
-            {
-                FreeSpaceText = $"القرص {root} غير متصل";
-                return;
-            }
+                var drive = new DriveInfo(root);
+                if (!drive.IsReady)
+                    return $"القرص {root} غير متصل";
 
-            var driveTypeArabic = drive.DriveType == DriveType.Removable ? "قرص خارجي" : "قرص محلي";
-            FreeSpaceText = $"{driveTypeArabic} ({root.TrimEnd('\\')}) — المساحة الحرة: {FormattingHelper.FormatBytes(drive.AvailableFreeSpace)}";
+                var driveTypeArabic = drive.DriveType == DriveType.Removable ? "قرص خارجي" : "قرص محلي";
+                return $"{driveTypeArabic} ({root.TrimEnd('\\')}) — المساحة الحرة: {FormattingHelper.FormatBytes(drive.AvailableFreeSpace)}";
+            }, token).WaitAsync(TimeSpan.FromSeconds(2), token);
+
+            FreeSpaceText = result;
         }
         catch
         {
-            FreeSpaceText = string.Empty;
+            FreeSpaceText = "القرص غير جاهز حالياً";
         }
     }
 
     public void Dispose()
     {
+        _healthGuard.LogWritten -= OnHealthGuardLogWritten;
         _expansionCts?.Cancel();
         _expansionCts?.Dispose();
+        _explorerCts?.Cancel();
+        _explorerCts?.Dispose();
+        _freeSpaceCts?.Cancel();
+        _freeSpaceCts?.Dispose();
         _downloadManager.Dispose();
         _apiHttpClient.Dispose();
         _downloadHttpClient.Dispose();

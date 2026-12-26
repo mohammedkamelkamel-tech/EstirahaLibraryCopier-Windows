@@ -66,9 +66,9 @@ jobs:
           $file = Get-Item $exePath
           Write-Host "Built $($file.Name) ($([math]::Round($file.Length / 1MB, 2)) MB)"
 
-      - name: Upload EstirahaLibraryCopier-v1.3.1-win-x64-EXE Artifact
+      - name: Upload EstirahaLibraryCopier-v1.4.0-win-x64-EXE Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: EstirahaLibraryCopier-v1.3.1-win-x64-EXE
+          name: EstirahaLibraryCopier-v1.4.0-win-x64-EXE
           path: EstirahaLibraryCopier-Windows/publish/win-x64/EstirahaLibraryCopier.exe
           retention-days: 30

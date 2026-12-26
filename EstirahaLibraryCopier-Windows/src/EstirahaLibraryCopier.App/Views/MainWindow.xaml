@@ -1,12 +1,11 @@
 <Window x:Class="EstirahaLibraryCopier.App.Views.MainWindow"
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        xmlns:wv2="clr-namespace:Microsoft.Web.WebView2.Wpf;assembly=Microsoft.Web.WebView2.Wpf"
-        Title="EstirahaLibraryCopier-Windows — متصفح وناسخ مكتبة الاستراحة (الإصدار 1.3.1)"
-        Width="1420"
-        Height="900"
-        MinWidth="1100"
-        MinHeight="700"
+        Title="EstirahaLibraryCopier-Windows — متصفح ومستعرض وناسخ مكتبة الاستراحة (الإصدار 1.4.0)"
+        Width="1480"
+        Height="920"
+        MinWidth="1140"
+        MinHeight="720"
         FlowDirection="RightToLeft"
         FontFamily="Segoe UI"
         FontSize="13"
@@ -18,16 +17,16 @@
             <RowDefinition Height="Auto" />
             <RowDefinition Height="Auto" />
             <RowDefinition Height="Auto" />
-            <RowDefinition Height="*" MinHeight="320" />
+            <RowDefinition Height="*" MinHeight="340" />
             <RowDefinition Height="6" />
-            <RowDefinition Height="260" MinHeight="175" />
+            <RowDefinition Height="250" MinHeight="170" />
             <RowDefinition Height="Auto" />
         </Grid.RowDefinitions>
 
-        <!-- Row 0: Estiraha WebView Tabs + Primary Copy & Selection Actions -->
+        <!-- Row 0: Estiraha Tabs + Primary Selection & Dual Copy Actions -->
         <Border Grid.Row="0" Background="{StaticResource SurfaceBrush}" BorderBrush="{StaticResource BorderHairlineBrush}" BorderThickness="0,0,0,1" Padding="12,9">
             <DockPanel LastChildFill="False">
-                <!-- Left: Persistent Browser Tabs for Both Estirahas -->
+                <!-- Left: Persistent Isolated Tabs for Both Estirahas -->
                 <StackPanel DockPanel.Dock="Left" Orientation="Horizontal" VerticalAlignment="Center">
                     <Button Content="استراحة الهامور (Emby)"
                             Command="{Binding SwitchToAlHamoorCommand}"
@@ -71,13 +70,13 @@
                     <Button Content="فحص البوابة" Style="{StaticResource ToolbarButtonStyle}" Click="OpenPortalInspector_Click" />
                 </StackPanel>
 
-                <!-- Right: App Selection & Dual Copy Actions -->
+                <!-- Right: App Selection & Download Actions -->
                 <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
-                    <Button Content="تحديد المجلد بالكامل"
+                    <Button Content="تحديد المجلد المفتوح"
                             Style="{StaticResource ToolbarButtonStyle}"
                             Margin="0,0,5,0"
                             Click="SelectCurrentFolder_Click"
-                            ToolTip="يحدد المجلد المفتوح حالياً داخل المتصفح لنسخ جميع محتوياته ومجلداته الفرعية" />
+                            ToolTip="يحدد المجلد المفتوح حالياً (في المستعرض أو المتصفح) لنسخ جميع محتوياته ومجلداته الفرعية" />
 
                     <Button Content="تحديد الكل"
                             Style="{StaticResource ToolbarButtonStyle}"
@@ -92,25 +91,26 @@
                     <Button Content="{Binding CopySeriesButtonLabel}"
                             Style="{StaticResource PrimaryButtonStyle}"
                             Margin="0,0,5,0"
-                            ToolTip="الطريقة الأولى: ينسخ المسلسل المحدد (أو عدة مسلسلات) بجميع مواسمه وحلقاته بجودتها الأصلية"
+                            ToolTip="نسخ المسلسل المحدد (أو عدة مسلسلات) بجميع مواسمه وحلقاته بجودتها الأصلية"
                             Command="{Binding CopySeriesAndEpisodesCommand}" />
 
                     <Button Content="{Binding CopyFolderButtonLabel}"
                             Style="{StaticResource PrimaryButtonStyle}"
                             Background="#157347"
                             Margin="0,0,5,0"
-                            ToolTip="الطريقة الثانية: ينسخ المجلد المحدد بجميع مجلداته الفرعية والمتداخلة والملفات بنفس الهيكل الأصلي"
+                            ToolTip="تنزيل المجلد المحدد بجميع مجلداته الفرعية والمتداخلة والملفات بنفس الهيكل والترتيب الأصلي"
                             Command="{Binding CopyFolderCompleteCommand}" />
 
                     <Button Content="{Binding DownloadSelectedButtonLabel}"
                             Style="{StaticResource ToolbarButtonStyle}"
                             FontWeight="Bold"
+                            ToolTip="تنزيل جميع العناصر المحددة من أي مستوى (ملفات فردية، مجلدات فرعية، مواسم، مسلسلات) في قائمة واحدة"
                             Command="{Binding DownloadSelectedCommand}" />
                 </StackPanel>
             </DockPanel>
         </Border>
 
-        <!-- Row 1: Chrome-like Embedded WebView Navigation Bar -->
+        <!-- Row 1: Chrome-like Embedded WebView2 Navigation Bar + Browser Reset -->
         <Border Grid.Row="1" Background="{StaticResource SubtleSurfaceBrush}" BorderBrush="{StaticResource BorderHairlineBrush}" BorderThickness="0,0,0,1" Padding="12,7">
             <Grid>
                 <Grid.ColumnDefinitions>
@@ -124,7 +124,15 @@
                     <Button Content="تقدم" Style="{StaticResource ToolbarButtonStyle}" Margin="0,0,4,0" Click="BrowserForward_Click" />
                     <Button Content="تحديث" Style="{StaticResource ToolbarButtonStyle}" Margin="0,0,4,0" Click="BrowserReload_Click" />
                     <Button Content="الرئيسية" Style="{StaticResource ToolbarButtonStyle}" Margin="0,0,4,0" Click="BrowserHome_Click" />
-                    <Button Content="مسح الصفحة للعناصر" Style="{StaticResource ToolbarButtonStyle}" Click="RescanPage_Click" />
+                    <Button Content="إعادة تشغيل المتصفح"
+                            Style="{StaticResource ToolbarButtonStyle}"
+                            BorderBrush="#D97706"
+                            Foreground="#92400E"
+                            FontWeight="SemiBold"
+                            Margin="0,0,4,0"
+                            ToolTip="يعيد تشغيل المتصفح المدمج بملف جلسة نظيف دون إغلاق البرنامج في حال بطء أو توقف الصفحة"
+                            Click="ResetActiveBrowser_Click" />
+                    <Button Content="مسح الصفحة" Style="{StaticResource ToolbarButtonStyle}" Click="RescanPage_Click" />
                 </StackPanel>
 
                 <DockPanel Grid.Column="1" Margin="0,0,10,0">
@@ -137,7 +145,7 @@
                 </DockPanel>
 
                 <CheckBox Grid.Column="2"
-                          Content="إظهار مربعات التحديد داخل الصفحة"
+                          Content="مربعات التحديد بالصفحة"
                           IsChecked="{Binding ShowInPageOverlay}"
                           Checked="OverlayToggle_Changed"
                           Unchecked="OverlayToggle_Changed"
@@ -189,24 +197,39 @@
             </Grid>
         </Border>
 
-        <!-- Row 3: Primary Embedded WebView2 Browser + Synchronized Page-Items Side Drawer -->
+        <!-- Row 3: Embedded WebView2 Browser + Multi-Level Hierarchical Library & Folder Explorer -->
         <Grid Grid.Row="3" Margin="12,8,12,4">
             <Grid.ColumnDefinitions>
-                <ColumnDefinition Width="*" MinWidth="540" />
+                <ColumnDefinition Width="*" MinWidth="480" />
                 <ColumnDefinition Width="6" />
-                <ColumnDefinition Width="325" MinWidth="240" />
+                <ColumnDefinition Width="480" MinWidth="340" />
             </Grid.ColumnDefinitions>
 
-            <!-- Live Dual WebView2 Container (Chrome-like native browsing of both Estirahas!) -->
+            <!-- Left: Live Isolated WebView2 Hosts (Lazy-loaded & safely resettable without app restart!) -->
             <Border Grid.Column="0" Background="White" BorderBrush="{StaticResource BorderHairlineBrush}" BorderThickness="1" CornerRadius="6">
                 <Grid>
-                    <!-- Persistent WebView2 #1: Estiraha Al-Hamoor (Emby) -->
-                    <wv2:WebView2 x:Name="AlHamoorWebView"
-                                  Visibility="{Binding IsAlHamoorTabActive, Converter={StaticResource BoolToVis}}" />
+                    <Grid x:Name="AlHamoorWebViewHost"
+                          Visibility="{Binding IsAlHamoorTabActive, Converter={StaticResource BoolToVis}}" />
 
-                    <!-- Persistent WebView2 #2: Second Estiraha Web Portal -->
-                    <wv2:WebView2 x:Name="SecondPortalWebView"
-                                  Visibility="{Binding IsSecondPortalTabActive, Converter={StaticResource BoolToVis}}" />
+                    <Grid x:Name="SecondPortalWebViewHost"
+                          Visibility="{Binding IsSecondPortalTabActive, Converter={StaticResource BoolToVis}}" />
+
+                    <!-- Non-blocking WebView2 Initialization / Recovery Overlay -->
+                    <Border x:Name="BrowserInitOverlay"
+                            Background="#F2FFFFFF"
+                            Visibility="Collapsed"
+                            CornerRadius="6">
+                        <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center" MaxWidth="460">
+                            <ProgressBar Width="240" Height="6" IsIndeterminate="True" Foreground="{StaticResource AccentBrush}" />
+                            <TextBlock x:Name="BrowserInitStatusText"
+                                       Text="جاري تشغيل المتصفح المدمج..."
+                                       Margin="0,12,0,0"
+                                       Foreground="{StaticResource TextPrimaryBrush}"
+                                       FontWeight="SemiBold"
+                                       TextWrapping="Wrap"
+                                       TextAlignment="Center" />
+                        </StackPanel>
+                    </Border>
 
                     <!-- Non-blocking Batch Expansion Overlay -->
                     <Border Background="#E6FFFFFF"
@@ -227,48 +250,219 @@
 
             <GridSplitter Grid.Column="1" Width="6" HorizontalAlignment="Stretch" Background="Transparent" />
 
-            <!-- Synchronized Companion Drawer: Detected Items in Current WebView Page -->
+            <!-- Right: Multi-Level Hierarchical Library Explorer + WebView Synchronized Page Items -->
             <Border Grid.Column="2" Background="{StaticResource SurfaceBrush}" BorderBrush="{StaticResource BorderHairlineBrush}" BorderThickness="1" CornerRadius="6">
-                <DockPanel>
-                    <Border DockPanel.Dock="Top" Background="{StaticResource SubtleSurfaceBrush}" BorderBrush="{StaticResource BorderHairlineBrush}" BorderThickness="0,0,0,1" Padding="10,8">
-                        <StackPanel>
-                            <TextBlock Text="عناصر الصفحة الحالية (متزامنة مع المتصفح)" FontWeight="Bold" FontSize="12.5" />
-                            <TextBlock Text="{Binding ActiveSessionStatusText}" FontSize="11.5" Foreground="{StaticResource AccentBrush}" TextWrapping="Wrap" Margin="0,3,0,0" />
-                        </StackPanel>
-                    </Border>
+                <TabControl SelectedIndex="{Binding SelectedRightPaneTabIndex}" BorderThickness="0" Background="Transparent" Padding="0">
+                    <!-- Tab 0: Unlimited-Depth Hierarchical Library & Folder Explorer -->
+                    <TabItem Header="مستعرض المكتبة والمجلدات (متدرج)">
+                        <DockPanel>
+                            <!-- Explorer Header + Depth Level + Session Info -->
+                            <Border DockPanel.Dock="Top" Background="{StaticResource SubtleSurfaceBrush}" BorderBrush="{StaticResource BorderHairlineBrush}" BorderThickness="0,0,0,1" Padding="10,7">
+                                <StackPanel>
+                                    <DockPanel>
+                                        <TextBlock DockPanel.Dock="Left"
+                                                   Text="{Binding ExplorerDepthLabel}"
+                                                   FontWeight="Bold"
+                                                   FontSize="12.5"
+                                                   Foreground="{StaticResource TextPrimaryBrush}" />
+                                        <TextBlock DockPanel.Dock="Right"
+                                                   Text="انقر مرتين أو «فتح» للدخول للمجلد"
+                                                   FontSize="11"
+                                                   Foreground="{StaticResource TextMutedBrush}" />
+                                    </DockPanel>
+                                    <TextBlock Text="{Binding ActiveSessionStatusText}"
+                                               FontSize="11"
+                                               Foreground="{StaticResource AccentBrush}"
+                                               TextWrapping="Wrap"
+                                               Margin="0,2,0,0" />
+                                </StackPanel>
+                            </Border>
 
-                    <DataGrid Style="{StaticResource ExplorerGridStyle}"
-                              BorderThickness="0"
-                              ItemsSource="{Binding DetectedPageItems}"
-                              RowHeight="34">
-                        <DataGrid.Columns>
-                            <DataGridTemplateColumn Width="42" Header="تحديد">
-                                <DataGridTemplateColumn.CellTemplate>
-                                    <DataTemplate>
-                                        <CheckBox IsChecked="{Binding IsSelected, UpdateSourceTrigger=PropertyChanged}"
-                                                  HorizontalAlignment="Center"
-                                                  VerticalAlignment="Center" />
-                                    </DataTemplate>
-                                </DataGridTemplateColumn.CellTemplate>
-                            </DataGridTemplateColumn>
-                            <DataGridTextColumn Width="*" Header="العنصر" Binding="{Binding Name}" IsReadOnly="True" />
-                            <DataGridTextColumn Width="68" Header="النوع" Binding="{Binding TypeLabel}" IsReadOnly="True" />
-                        </DataGrid.Columns>
-                    </DataGrid>
-                </DockPanel>
+                            <!-- Explorer Navigation Toolbar -->
+                            <Border DockPanel.Dock="Top" Background="{StaticResource SurfaceBrush}" BorderBrush="{StaticResource BorderHairlineBrush}" BorderThickness="0,0,0,1" Padding="8,6">
+                                <Grid>
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="Auto" />
+                                        <ColumnDefinition Width="*" />
+                                    </Grid.ColumnDefinitions>
+
+                                    <StackPanel Grid.Column="0" Orientation="Horizontal" Margin="0,0,6,0">
+                                        <Button Content="تحميل المكتبة"
+                                                Style="{StaticResource ToolbarButtonStyle}"
+                                                Padding="8,4"
+                                                FontSize="12"
+                                                Margin="0,0,4,0"
+                                                Command="{Binding ExplorerLoadRootCommand}" />
+                                        <Button Content="رجوع للأعلى"
+                                                Style="{StaticResource ToolbarButtonStyle}"
+                                                Padding="8,4"
+                                                FontSize="12"
+                                                Margin="0,0,4,0"
+                                                IsEnabled="{Binding CanExplorerGoBack}"
+                                                Command="{Binding ExplorerGoBackCommand}" />
+                                        <Button Content="تحديث"
+                                                Style="{StaticResource ToolbarButtonStyle}"
+                                                Padding="8,4"
+                                                FontSize="12"
+                                                Command="{Binding ExplorerRefreshCommand}" />
+                                    </StackPanel>
+
+                                    <TextBox Grid.Column="1"
+                                             Style="{StaticResource ExplorerInputStyle}"
+                                             FontSize="12"
+                                             Padding="6,3"
+                                             ToolTip="تصفية سريعة لعناصر المجلد الحالي"
+                                             Text="{Binding ExplorerFilterText, UpdateSourceTrigger=PropertyChanged}" />
+                                </Grid>
+                            </Border>
+
+                            <!-- Clickable Breadcrumb Trail (Level 1 -> Level 2 -> Level 3 -> Level 4+) -->
+                            <Border DockPanel.Dock="Top" Background="#F8FAFC" BorderBrush="{StaticResource BorderHairlineBrush}" BorderThickness="0,0,0,1" Padding="8,5">
+                                <ItemsControl ItemsSource="{Binding ExplorerBreadcrumbs}">
+                                    <ItemsControl.ItemsPanel>
+                                        <ItemsPanelTemplate>
+                                            <WrapPanel Orientation="Horizontal" />
+                                        </ItemsPanelTemplate>
+                                    </ItemsControl.ItemsPanel>
+                                    <ItemsControl.ItemTemplate>
+                                        <DataTemplate>
+                                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="0,1,2,1">
+                                                <Button Content="{Binding Title}"
+                                                        Command="{Binding DataContext.ExplorerBreadcrumbClickCommand, RelativeSource={RelativeSource AncestorType=Window}}"
+                                                        CommandParameter="{Binding}"
+                                                        Padding="6,2"
+                                                        FontSize="11.5"
+                                                        Cursor="Hand">
+                                                    <Button.Style>
+                                                        <Style TargetType="Button" BasedOn="{StaticResource ToolbarButtonStyle}">
+                                                            <Style.Triggers>
+                                                                <DataTrigger Binding="{Binding IsLast}" Value="True">
+                                                                    <Setter Property="FontWeight" Value="Bold" />
+                                                                    <Setter Property="Foreground" Value="{StaticResource AccentBrush}" />
+                                                                    <Setter Property="Background" Value="#EBF5FF" />
+                                                                </DataTrigger>
+                                                            </Style.Triggers>
+                                                        </Style>
+                                                    </Button.Style>
+                                                </Button>
+                                                <TextBlock Text=" ‹ "
+                                                           Foreground="{StaticResource TextMutedBrush}"
+                                                           VerticalAlignment="Center"
+                                                           FontWeight="Bold">
+                                                    <TextBlock.Style>
+                                                        <Style TargetType="TextBlock">
+                                                            <Style.Triggers>
+                                                                <DataTrigger Binding="{Binding IsLast}" Value="True">
+                                                                    <Setter Property="Visibility" Value="Collapsed" />
+                                                                </DataTrigger>
+                                                            </Style.Triggers>
+                                                        </Style>
+                                                    </TextBlock.Style>
+                                                </TextBlock>
+                                            </StackPanel>
+                                        </DataTemplate>
+                                    </ItemsControl.ItemTemplate>
+                                </ItemsControl>
+                            </Border>
+
+                            <!-- Non-blocking Explorer Loading Bar -->
+                            <ProgressBar DockPanel.Dock="Top"
+                                         Height="3"
+                                         IsIndeterminate="True"
+                                         Foreground="{StaticResource AccentBrush}"
+                                         Visibility="{Binding IsExplorerLoading, Converter={StaticResource BoolToVis}}" />
+
+                            <!-- Explorer Footer Status -->
+                            <Border DockPanel.Dock="Bottom" Background="{StaticResource SubtleSurfaceBrush}" BorderBrush="{StaticResource BorderHairlineBrush}" BorderThickness="0,1,0,0" Padding="8,5">
+                                <TextBlock Text="{Binding ExplorerStatusText}"
+                                           FontSize="11.5"
+                                           Foreground="{StaticResource TextMutedBrush}"
+                                           TextWrapping="Wrap" />
+                            </Border>
+
+                            <!-- Multi-Level File & Folder Explorer DataGrid -->
+                            <DataGrid Style="{StaticResource ExplorerGridStyle}"
+                                      BorderThickness="0"
+                                      ItemsSource="{Binding ExplorerItems}"
+                                      MouseDoubleClick="ExplorerGrid_MouseDoubleClick"
+                                      RowHeight="34">
+                                <DataGrid.Columns>
+                                    <DataGridTemplateColumn Width="42" Header="تحديد">
+                                        <DataGridTemplateColumn.CellTemplate>
+                                            <DataTemplate>
+                                                <CheckBox IsChecked="{Binding IsSelected, UpdateSourceTrigger=PropertyChanged}"
+                                                          HorizontalAlignment="Center"
+                                                          VerticalAlignment="Center" />
+                                            </DataTemplate>
+                                        </DataGridTemplateColumn.CellTemplate>
+                                    </DataGridTemplateColumn>
+                                    <DataGridTextColumn Width="*" MinWidth="150" Header="المجلد / الملف" Binding="{Binding Name}" IsReadOnly="True" />
+                                    <DataGridTextColumn Width="68" Header="النوع" Binding="{Binding TypeLabel}" IsReadOnly="True" />
+                                    <DataGridTextColumn Width="72" Header="الحجم" Binding="{Binding SizeText}" IsReadOnly="True" />
+                                    <DataGridTemplateColumn Width="56" Header="فتح">
+                                        <DataGridTemplateColumn.CellTemplate>
+                                            <DataTemplate>
+                                                <Button Content="فتح"
+                                                        Style="{StaticResource ToolbarButtonStyle}"
+                                                        Padding="6,2"
+                                                        FontSize="11"
+                                                        HorizontalAlignment="Center"
+                                                        VerticalAlignment="Center"
+                                                        Visibility="{Binding IsContainer, Converter={StaticResource BoolToVis}}"
+                                                        Command="{Binding DataContext.ExplorerOpenFolderCommand, RelativeSource={RelativeSource AncestorType=Window}}"
+                                                        CommandParameter="{Binding}" />
+                                            </DataTemplate>
+                                        </DataGridTemplateColumn.CellTemplate>
+                                    </DataGridTemplateColumn>
+                                </DataGrid.Columns>
+                            </DataGrid>
+                        </DockPanel>
+                    </TabItem>
+
+                    <!-- Tab 1: Synchronized WebView2 In-Page Elements -->
+                    <TabItem Header="عناصر صفحة المتصفح">
+                        <DockPanel>
+                            <Border DockPanel.Dock="Top" Background="{StaticResource SubtleSurfaceBrush}" BorderBrush="{StaticResource BorderHairlineBrush}" BorderThickness="0,0,0,1" Padding="10,8">
+                                <StackPanel>
+                                    <TextBlock Text="عناصر الصفحة المفتوحة في المتصفح المدمج" FontWeight="Bold" FontSize="12.5" />
+                                    <TextBlock Text="{Binding ActiveSessionStatusText}" FontSize="11.5" Foreground="{StaticResource AccentBrush}" TextWrapping="Wrap" Margin="0,3,0,0" />
+                                </StackPanel>
+                            </Border>
+
+                            <DataGrid Style="{StaticResource ExplorerGridStyle}"
+                                      BorderThickness="0"
+                                      ItemsSource="{Binding DetectedPageItems}"
+                                      RowHeight="34">
+                                <DataGrid.Columns>
+                                    <DataGridTemplateColumn Width="42" Header="تحديد">
+                                        <DataGridTemplateColumn.CellTemplate>
+                                            <DataTemplate>
+                                                <CheckBox IsChecked="{Binding IsSelected, UpdateSourceTrigger=PropertyChanged}"
+                                                          HorizontalAlignment="Center"
+                                                          VerticalAlignment="Center" />
+                                            </DataTemplate>
+                                        </DataGridTemplateColumn.CellTemplate>
+                                    </DataGridTemplateColumn>
+                                    <DataGridTextColumn Width="*" Header="العنصر" Binding="{Binding Name}" IsReadOnly="True" />
+                                    <DataGridTextColumn Width="72" Header="النوع" Binding="{Binding TypeLabel}" IsReadOnly="True" />
+                                </DataGrid.Columns>
+                            </DataGrid>
+                        </DockPanel>
+                    </TabItem>
+                </TabControl>
             </Border>
         </Grid>
 
         <!-- Row 4: Resizable Splitter -->
         <GridSplitter Grid.Row="4" Height="6" HorizontalAlignment="Stretch" Background="Transparent" />
 
-        <!-- Row 5: Unified Resumable Download Queue Panel -->
+        <!-- Row 5: Unified Resumable Download Queue Panel + Persistent Error Log -->
         <Border Grid.Row="5" Margin="12,0,12,8" Background="{StaticResource SurfaceBrush}" BorderBrush="{StaticResource BorderHairlineBrush}" BorderThickness="1" CornerRadius="6">
             <DockPanel>
                 <Border DockPanel.Dock="Top" Background="{StaticResource SubtleSurfaceBrush}" BorderBrush="{StaticResource BorderHairlineBrush}" BorderThickness="0,0,0,1" Padding="10,6">
                     <DockPanel>
                         <StackPanel DockPanel.Dock="Left" Orientation="Horizontal" VerticalAlignment="Center">
-                            <TextBlock Text="قائمة الانتظار الموحدة (تعمل بجلسة المتصفح المدمج)" FontWeight="Bold" VerticalAlignment="Center" />
+                            <TextBlock Text="قائمة الانتظار الموحدة (تعمل بجلسة المستخدم المصرح بها)" FontWeight="Bold" VerticalAlignment="Center" />
                             <TextBlock Text="عدد التنزيلات المتزامنة:" Foreground="{StaticResource TextMutedBrush}" VerticalAlignment="Center" Margin="14,0,6,0" FontSize="12" />
                             <ComboBox Width="110"
                                       ItemsSource="{Binding ConcurrencyOptions}"
@@ -308,7 +502,7 @@
                     </Grid>
                 </Border>
 
-                <!-- Queue & Diagnostic Log Tabs -->
+                <!-- Queue & Diagnostic / Crash Log Tabs -->
                 <TabControl BorderThickness="0" Background="Transparent" Padding="0">
                     <TabItem Header="قائمة التنزيل">
                         <DataGrid Style="{StaticResource ExplorerGridStyle}"
@@ -317,7 +511,7 @@
                                   RowHeight="34">
                             <DataGrid.Columns>
                                 <DataGridTextColumn Width="*" MinWidth="175" Header="الملف" Binding="{Binding FileName}" IsReadOnly="True" />
-                                <DataGridTextColumn Width="140" Header="مجلد الحفظ" Binding="{Binding DestinationFolderSummary}" IsReadOnly="True" />
+                                <DataGridTextColumn Width="145" Header="مجلد الحفظ" Binding="{Binding DestinationFolderSummary}" IsReadOnly="True" />
                                 <DataGridTextColumn Width="115" Header="المصدر" Binding="{Binding ProfileName}" IsReadOnly="True" />
                                 <DataGridTemplateColumn Width="120" Header="التقدم">
                                     <DataGridTemplateColumn.CellTemplate>
@@ -375,8 +569,9 @@
                             <Border DockPanel.Dock="Top" Background="{StaticResource SubtleSurfaceBrush}" BorderBrush="{StaticResource BorderHairlineBrush}" BorderThickness="0,0,0,1" Padding="8,4">
                                 <StackPanel Orientation="Horizontal">
                                     <Button Content="نسخ السجل" Style="{StaticResource ToolbarButtonStyle}" Padding="8,2" FontSize="11.5" Margin="0,0,6,0" Command="{Binding CopyDownloadLogCommand}" />
+                                    <Button Content="فتح ملف السجل" Style="{StaticResource ToolbarButtonStyle}" Padding="8,2" FontSize="11.5" Margin="0,0,6,0" Command="{Binding OpenLogFileCommand}" />
                                     <Button Content="مسح السجل" Style="{StaticResource ToolbarButtonStyle}" Padding="8,2" FontSize="11.5" Command="{Binding ClearDownloadLogCommand}" />
-                                    <TextBlock Text="يعرض تفاصيل طلبات التنزيل وحالة HTTP الفعلية وأسباب الأخطاء (مع إخفاء الرموز السرية)." Foreground="{StaticResource TextMutedBrush}" VerticalAlignment="Center" Margin="10,0,0,0" FontSize="11.5" />
+                                    <TextBlock Text="يسجّل أخطاء التطبيق وحالة المتصفح المدمج وتفاصيل HTTP للتنزيل على القرص تلقائياً (مع إخفاء الرموز السرية)." Foreground="{StaticResource TextMutedBrush}" VerticalAlignment="Center" Margin="10,0,0,0" FontSize="11.5" />
                                 </StackPanel>
                             </Border>
                             <TextBox Text="{Binding DownloadLogText, Mode=OneWay}"

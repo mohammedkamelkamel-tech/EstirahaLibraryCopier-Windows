@@ -257,11 +257,12 @@ public static class WebViewSelectionBridgeScript
     const candidates = document.querySelectorAll('.card[data-id], .listItem[data-id]');
 
     candidates.forEach(el => {
+      if (detected.length >= 250) return;
       const embyId = (el.getAttribute('data-id') || '').trim();
       if (!embyId || seen.has(embyId)) return;
 
-      const rect = el.getBoundingClientRect();
-      if (rect.width < 20 || rect.height < 20) return;
+      // Avoid forced synchronous layout reflow (getBoundingClientRect) on hundreds of cards
+      if (el.offsetParent === null) return;
 
       const embyType = (el.getAttribute('data-type') || '').trim();
       const lowerType = embyType.toLowerCase();
@@ -517,32 +518,52 @@ public static class WebViewSelectionBridgeScript
   }
 
   let currentDetected = [];
+  let isScanning = false;
+
+  function isOwnOverlayNode(node) {
+    if (!node || node.nodeType !== 1) return false;
+    return node.id === 'elc-bridge-styles' ||
+           node.id === 'elc-active-popup' ||
+           (node.classList && (node.classList.contains('elc-overlay-box') || node.classList.contains('elc-popup-menu')));
+  }
 
   function scanPage() {
-    injectStyles();
-    extractEmbySession();
+    if (isScanning) return;
+    isScanning = true;
+    try {
+      observer.disconnect();
+      injectStyles();
+      extractEmbySession();
 
-    const entries = IS_EMBY ? detectEmbyItems() : detectPortalItems();
-    currentDetected = entries.map(e => e.item);
-    entries.forEach(attachOverlay);
+      const entries = IS_EMBY ? detectEmbyItems() : detectPortalItems();
+      currentDetected = entries.map(e => e.item);
+      entries.forEach(attachOverlay);
 
-    const sig = location.href + '|' + currentDetected.map(i => i.id + ':' + i.title).join('|');
-    if (sig !== lastItemsSignature) {
-      lastItemsSignature = sig;
-      postToHost({
-        action: 'pageItems',
-        profileId: PROFILE_ID,
-        pageUrl: location.href,
-        pageTitle: document.title || '',
-        embyParentId: IS_EMBY ? extractEmbyParentIdFromUrl() : '',
-        items: currentDetected
-      });
+      const sig = location.href + '|' + currentDetected.map(i => i.id + ':' + i.title).join('|');
+      if (sig !== lastItemsSignature) {
+        lastItemsSignature = sig;
+        postToHost({
+          action: 'pageItems',
+          profileId: PROFILE_ID,
+          pageUrl: location.href,
+          pageTitle: document.title || '',
+          embyParentId: IS_EMBY ? extractEmbyParentIdFromUrl() : '',
+          items: currentDetected
+        });
+      }
+    } catch (_) {
+    } finally {
+      isScanning = false;
+      if (document.body) {
+        observer.observe(document.body, { childList: true, subtree: true });
+      }
     }
   }
 
   function scheduleScan() {
+    if (isScanning) return;
     if (scanTimer) clearTimeout(scanTimer);
-    scanTimer = setTimeout(scanPage, 280);
+    scanTimer = setTimeout(scanPage, 650);
   }
 
   window.__elcBridge = {
@@ -597,14 +618,32 @@ public static class WebViewSelectionBridgeScript
     }
   };
 
-  const observer = new MutationObserver(scheduleScan);
+  const observer = new MutationObserver(function (mutations) {
+    if (isScanning) return;
+    let hasExternalChange = false;
+    for (let i = 0; i < mutations.length; i++) {
+      const m = mutations[i];
+      if (isOwnOverlayNode(m.target)) continue;
+      for (let j = 0; j < m.addedNodes.length; j++) {
+        if (!isOwnOverlayNode(m.addedNodes[j])) {
+          hasExternalChange = true;
+          break;
+        }
+      }
+      if (hasExternalChange) break;
+    }
+    if (hasExternalChange) scheduleScan();
+  });
+
   if (document.body) {
     observer.observe(document.body, { childList: true, subtree: true });
   }
   window.addEventListener('hashchange', scheduleScan);
   window.addEventListener('popstate', scheduleScan);
-  setInterval(extractEmbySession, 3000);
-  scanPage();
+  setInterval(function () {
+    if (!lastSessionSignature) extractEmbySession();
+  }, 4000);
+  setTimeout(scanPage, 400);
 })();
 """;
     }

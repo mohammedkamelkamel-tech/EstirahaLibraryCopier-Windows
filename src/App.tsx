@@ -334,10 +334,9 @@ export default function App() {
                 <p className="text-sm text-slate-600 mt-2 leading-relaxed">
                   تم بناء الإصدار <strong>{VERSION}</strong> فعلياً باستخدام .NET 8 SDK 8.0.428 مع ترجمة
                   جميع ملفات XAML/BAML، ونجاح جميع اختبارات xUnit ({TESTS_PASSED}/{TESTS_TOTAL}) بما فيها
-                  اختبارات تنزيل فعلية عبر خوادم HTTP محلية مع التحقق ببصمة SHA-256 لجسر التصفح والتحديد داخل{' '}
-                  <strong>WebView2</strong> وطريقتي <strong>«نسخ المسلسل وحلقاته»</strong> و
-                  <strong>«نسخ المجلد بالكامل»</strong> على الاستراحتين مع استكمال HTTP Range (206)، وإنتاج ملف{' '}
-                  {EXE_FILE_NAME} جاهز للتنزيل مباشرة.
+                  اختبارات إعادة التشغيل والاستعادة من التعليق، والتنقل المتدرج عبر جميع المستويات (المستوى 1 حتى 5+)،
+                  وتنزيل ملف واحد ومجلد كامل ومجلد فرعي فقط ومسلسل كامل وتحديد مختلط عبر خوادم HTTP فعلية
+                  مع التحقق ببصمة SHA-256 على الاستراحتين، وإنتاج ملف {EXE_FILE_NAME} جاهز للتنزيل مباشرة.
                 </p>
                 <div className="mt-4 flex flex-wrap items-center gap-3">
                   <a

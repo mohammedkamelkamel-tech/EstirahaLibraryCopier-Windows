@@ -12,6 +12,7 @@ public sealed class SettingsStore
 {
     private readonly string _settingsFilePath;
     private readonly ISecretProtector _secretProtector;
+    private readonly object _ioLock = new();
 
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
@@ -33,39 +34,55 @@ public sealed class SettingsStore
 
     public AppSettings Load()
     {
-        if (!File.Exists(_settingsFilePath))
+        lock (_ioLock)
         {
-            return CreateDefaultSettings();
-        }
-
-        try
-        {
-            var json = File.ReadAllText(_settingsFilePath);
-            var settings = JsonSerializer.Deserialize<AppSettings>(json, JsonOptions);
-            if (settings is null || settings.Profiles.Count == 0)
+            if (!File.Exists(_settingsFilePath))
             {
                 return CreateDefaultSettings();
             }
 
-            EnsureRequiredProfiles(settings);
-            return settings;
-        }
-        catch
-        {
-            return CreateDefaultSettings();
+            try
+            {
+                var json = File.ReadAllText(_settingsFilePath);
+                var settings = JsonSerializer.Deserialize<AppSettings>(json, JsonOptions);
+                if (settings is null || settings.Profiles.Count == 0)
+                {
+                    return CreateDefaultSettings();
+                }
+
+                EnsureRequiredProfiles(settings);
+                return settings;
+            }
+            catch
+            {
+                // Quarantine corrupted settings file instead of crashing or hanging on startup
+                try
+                {
+                    var corruptBackup = _settingsFilePath + ".corrupt";
+                    File.Copy(_settingsFilePath, corruptBackup, overwrite: true);
+                }
+                catch { }
+
+                return CreateDefaultSettings();
+            }
         }
     }
 
     public void Save(AppSettings settings)
     {
-        var dir = Path.GetDirectoryName(_settingsFilePath);
-        if (!string.IsNullOrWhiteSpace(dir))
+        lock (_ioLock)
         {
-            Directory.CreateDirectory(dir);
-        }
+            var dir = Path.GetDirectoryName(_settingsFilePath);
+            if (!string.IsNullOrWhiteSpace(dir))
+            {
+                Directory.CreateDirectory(dir);
+            }
 
-        var json = JsonSerializer.Serialize(settings, JsonOptions);
-        File.WriteAllText(_settingsFilePath, json);
+            var json = JsonSerializer.Serialize(settings, JsonOptions);
+            var tempPath = _settingsFilePath + ".tmp";
+            File.WriteAllText(tempPath, json);
+            File.Move(tempPath, _settingsFilePath, overwrite: true);
+        }
     }
 
     public void SetProfileSecret(EstirahaProfile profile, string? plaintextSecret)
