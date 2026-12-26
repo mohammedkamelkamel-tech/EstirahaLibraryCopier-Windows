@@ -3,7 +3,6 @@ using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using System.Text;
 using System.Text.Json;
-using System.Text.Json.Serialization;
 using EstirahaLibraryCopier.Core.Models;
 using EstirahaLibraryCopier.Core.Utilities;
 
@@ -11,13 +10,18 @@ namespace EstirahaLibraryCopier.Core.Connectors;
 
 /// <summary>
 /// Official Emby Server REST API connector for Estiraha Al-Hamoor (http://30.30.30.30:8096).
-/// Uses standard Emby authentication and strictly honors server-side download permissions (CanDownload).
+/// Uses standard Emby MediaBrowser authentication, authoritative item/MediaSource hydration,
+/// official /emby/Items/{Id}/Download endpoints with api_key + headers, and strictly honors
+/// server-side download permissions (CanDownload).
 /// </summary>
 public sealed class EmbyConnector : IEstirahaConnector
 {
     private const string ClientName = "EstirahaLibraryCopier";
-    private const string ClientVersion = "1.0.0";
+    private const string ClientVersion = "1.3.1";
     private const string DeviceName = "WindowsDesktop";
+
+    private const string StandardItemFields =
+        "MediaSources,CanDownload,Path,ProductionYear,RunTimeTicks,ParentId,SeriesName,IndexNumber,ParentIndexNumber,ChildCount,RecursiveItemCount";
 
     private readonly HttpClient _httpClient;
     private static readonly JsonSerializerOptions JsonOptions = new()
@@ -44,7 +48,7 @@ public sealed class EmbyConnector : IEstirahaConnector
         if (!string.IsNullOrWhiteSpace(token))
             parts.Add($"Token=\"{EscapeHeaderValue(token)}\"");
 
-        return "Emby " + string.Join(", ", parts);
+        return "MediaBrowser " + string.Join(", ", parts);
     }
 
     public async Task<ConnectionTestResult> TestConnectionAsync(
@@ -53,12 +57,16 @@ public sealed class EmbyConnector : IEstirahaConnector
         CancellationToken cancellationToken = default)
     {
         var baseUri = NormalizeBaseUri(profile.BaseUrl);
-        using var request = new HttpRequestMessage(HttpMethod.Get, new Uri(baseUri, "System/Info/Public"));
-        ApplyHeaders(request, profile, unprotectedSecret);
 
         try
         {
-            using var response = await _httpClient.SendAsync(request, cancellationToken);
+            using var response = await SendEmbyGetWithRouteFallbackAsync(
+                baseUri,
+                "System/Info/Public",
+                profile,
+                unprotectedSecret,
+                cancellationToken);
+
             if (!response.IsSuccessStatusCode)
             {
                 return new ConnectionTestResult
@@ -125,23 +133,22 @@ public sealed class EmbyConnector : IEstirahaConnector
             };
         }
 
-        using var request = new HttpRequestMessage(HttpMethod.Post, new Uri(baseUri, "Users/AuthenticateByName"));
-        ApplyHeaders(request, profile, token: null);
-
-        var payload = new
+        var payloadJson = JsonSerializer.Serialize(new
         {
             Username = username.Trim(),
             Pw = passwordOrSecret ?? string.Empty
-        };
-
-        request.Content = new StringContent(
-            JsonSerializer.Serialize(payload),
-            Encoding.UTF8,
-            "application/json");
+        });
 
         try
         {
-            using var response = await _httpClient.SendAsync(request, cancellationToken);
+            using var response = await SendEmbyPostWithRouteFallbackAsync(
+                baseUri,
+                "Users/AuthenticateByName",
+                payloadJson,
+                profile,
+                token: null,
+                cancellationToken);
+
             if (response.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
             {
                 return new AuthenticationResult
@@ -153,10 +160,11 @@ public sealed class EmbyConnector : IEstirahaConnector
 
             if (!response.IsSuccessStatusCode)
             {
+                var body = await ReadSafeErrorSnippetAsync(response, cancellationToken);
                 return new AuthenticationResult
                 {
                     Success = false,
-                    MessageArabic = $"فشل تسجيل الدخول في Emby (رمز HTTP {(int)response.StatusCode})."
+                    MessageArabic = $"فشل تسجيل الدخول في Emby (HTTP {(int)response.StatusCode}): {body}"
                 };
             }
 
@@ -210,11 +218,10 @@ public sealed class EmbyConnector : IEstirahaConnector
             };
         }
 
-        // Validate token legitimately against /Users/Me or /Users
-        using var meReq = new HttpRequestMessage(HttpMethod.Get, new Uri(baseUri, "Users/Me"));
-        ApplyHeaders(meReq, profile, token.Trim());
+        var cleanToken = token.Trim();
 
-        using var meResp = await _httpClient.SendAsync(meReq, cancellationToken);
+        // Validate token legitimately against /emby/Users/Me or /emby/Users
+        using var meResp = await SendEmbyGetWithRouteFallbackAsync(baseUri, "Users/Me", profile, cleanToken, cancellationToken);
         if (meResp.IsSuccessStatusCode)
         {
             var user = await meResp.Content.ReadFromJsonAsync<EmbyUserDto>(JsonOptions, cancellationToken);
@@ -225,18 +232,14 @@ public sealed class EmbyConnector : IEstirahaConnector
                     Success = true,
                     UserId = user.Id,
                     Username = user.Name ?? profile.Username,
-                    AccessTokenOrSecret = token.Trim(),
+                    AccessTokenOrSecret = cleanToken,
                     EnableContentDownloading = user.Policy?.EnableContentDownloading ?? true,
                     MessageArabic = $"تم التحقق من الرمز بنجاح للحساب {user.Name}."
                 };
             }
         }
 
-        // Fallback for API keys bound to a specific UserId or username
-        using var usersReq = new HttpRequestMessage(HttpMethod.Get, new Uri(baseUri, "Users"));
-        ApplyHeaders(usersReq, profile, token.Trim());
-        using var usersResp = await _httpClient.SendAsync(usersReq, cancellationToken);
-
+        using var usersResp = await SendEmbyGetWithRouteFallbackAsync(baseUri, "Users", profile, cleanToken, cancellationToken);
         if (!usersResp.IsSuccessStatusCode)
         {
             return new AuthenticationResult
@@ -266,7 +269,7 @@ public sealed class EmbyConnector : IEstirahaConnector
             Success = true,
             UserId = matched.Id,
             Username = matched.Name ?? profile.Username,
-            AccessTokenOrSecret = token.Trim(),
+            AccessTokenOrSecret = cleanToken,
             EnableContentDownloading = matched.Policy?.EnableContentDownloading ?? true,
             MessageArabic = $"تم التحقق من مفتاح API بنجاح (المستخدم: {matched.Name})."
         };
@@ -279,12 +282,9 @@ public sealed class EmbyConnector : IEstirahaConnector
     {
         EnsureAuthenticated(profile, unprotectedSecret);
         var baseUri = NormalizeBaseUri(profile.BaseUrl);
-        var url = new Uri(baseUri, $"Users/{Uri.EscapeDataString(profile.UserId)}/Views");
+        var endpoint = $"Users/{Uri.EscapeDataString(profile.UserId)}/Views";
 
-        using var request = new HttpRequestMessage(HttpMethod.Get, url);
-        ApplyHeaders(request, profile, unprotectedSecret);
-
-        using var response = await _httpClient.SendAsync(request, cancellationToken);
+        using var response = await SendEmbyGetWithRouteFallbackAsync(baseUri, endpoint, profile, unprotectedSecret, cancellationToken);
         await EnsureSuccessOrThrowArabicAsync(response, cancellationToken);
 
         var query = await response.Content.ReadFromJsonAsync<EmbyItemsResult>(JsonOptions, cancellationToken);
@@ -301,17 +301,13 @@ public sealed class EmbyConnector : IEstirahaConnector
         EnsureAuthenticated(profile, unprotectedSecret);
         var baseUri = NormalizeBaseUri(profile.BaseUrl);
 
-        var fields = "MediaSources,CanDownload,Path,ProductionYear,RunTimeTicks,ParentId,SeriesName,IndexNumber,ParentIndexNumber,ChildCount,RecursiveItemCount";
         var endpoint = $"Users/{Uri.EscapeDataString(profile.UserId)}/Items" +
                        $"?Recursive=true" +
                        $"&IncludeItemTypes=Series,Movie" +
-                       $"&Fields={Uri.EscapeDataString(fields)}" +
+                       $"&Fields={Uri.EscapeDataString(StandardItemFields)}" +
                        $"&SortBy=IsFolder,SortName&SortOrder=Ascending";
 
-        using var request = new HttpRequestMessage(HttpMethod.Get, new Uri(baseUri, endpoint));
-        ApplyHeaders(request, profile, unprotectedSecret);
-
-        using var response = await _httpClient.SendAsync(request, cancellationToken);
+        using var response = await SendEmbyGetWithRouteFallbackAsync(baseUri, endpoint, profile, unprotectedSecret, cancellationToken);
         await EnsureSuccessOrThrowArabicAsync(response, cancellationToken);
 
         var query = await response.Content.ReadFromJsonAsync<EmbyItemsResult>(JsonOptions, cancellationToken);
@@ -329,16 +325,12 @@ public sealed class EmbyConnector : IEstirahaConnector
         EnsureAuthenticated(profile, unprotectedSecret);
         var baseUri = NormalizeBaseUri(profile.BaseUrl);
 
-        var fields = "MediaSources,CanDownload,Path,ProductionYear,RunTimeTicks,ParentId,SeriesName,IndexNumber,ParentIndexNumber,ChildCount,RecursiveItemCount";
         var endpoint = $"Users/{Uri.EscapeDataString(profile.UserId)}/Items" +
                        $"?ParentId={Uri.EscapeDataString(parent.Id)}" +
-                       $"&Fields={Uri.EscapeDataString(fields)}" +
+                       $"&Fields={Uri.EscapeDataString(StandardItemFields)}" +
                        $"&SortBy=IsFolder,ParentIndexNumber,IndexNumber,SortName&SortOrder=Ascending";
 
-        using var request = new HttpRequestMessage(HttpMethod.Get, new Uri(baseUri, endpoint));
-        ApplyHeaders(request, profile, unprotectedSecret);
-
-        using var response = await _httpClient.SendAsync(request, cancellationToken);
+        using var response = await SendEmbyGetWithRouteFallbackAsync(baseUri, endpoint, profile, unprotectedSecret, cancellationToken);
         await EnsureSuccessOrThrowArabicAsync(response, cancellationToken);
 
         var query = await response.Content.ReadFromJsonAsync<EmbyItemsResult>(JsonOptions, cancellationToken);
@@ -359,18 +351,14 @@ public sealed class EmbyConnector : IEstirahaConnector
             return [];
 
         var baseUri = NormalizeBaseUri(profile.BaseUrl);
-        var fields = "MediaSources,CanDownload,Path,ProductionYear,RunTimeTicks,ParentId,SeriesName,IndexNumber,ParentIndexNumber";
         var endpoint = $"Users/{Uri.EscapeDataString(profile.UserId)}/Items" +
                        $"?Recursive=true" +
                        $"&SearchTerm={Uri.EscapeDataString(queryText.Trim())}" +
                        $"&IncludeItemTypes=Movie,Series,Season,Episode,Video" +
-                       $"&Fields={Uri.EscapeDataString(fields)}" +
+                       $"&Fields={Uri.EscapeDataString(StandardItemFields)}" +
                        $"&Limit=100";
 
-        using var request = new HttpRequestMessage(HttpMethod.Get, new Uri(baseUri, endpoint));
-        ApplyHeaders(request, profile, unprotectedSecret);
-
-        using var response = await _httpClient.SendAsync(request, cancellationToken);
+        using var response = await SendEmbyGetWithRouteFallbackAsync(baseUri, endpoint, profile, unprotectedSecret, cancellationToken);
         await EnsureSuccessOrThrowArabicAsync(response, cancellationToken);
 
         var query = await response.Content.ReadFromJsonAsync<EmbyItemsResult>(JsonOptions, cancellationToken);
@@ -378,7 +366,101 @@ public sealed class EmbyConnector : IEstirahaConnector
         return items.Select(dto => MapItem(dto, profile.Id, BuildSearchSubfolder(dto), isRootLibrary: false)).ToList();
     }
 
-    public Task<DownloadRequestSpec> ResolveDownloadRequestAsync(
+    /// <summary>
+    /// Hydrates authoritative item details (real ItemType, IsFolder, CanDownload, MediaSourceId,
+    /// original FileName, Container, SizeBytes) directly from Emby Server.
+    /// Prevents HTTP 400 Bad Request caused by unhydrated WebView DOM elements or missing MediaSourceId.
+    /// </summary>
+    public async Task<MediaItem?> RefreshItemMetadataAsync(
+        EstirahaProfile profile,
+        string? unprotectedSecret,
+        MediaItem item,
+        CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(item.Id))
+            return item;
+
+        // Skip redundant network roundtrip if item already has authoritative metadata from GetChildrenAsync
+        if (!item.IsContainer &&
+            ((item.SizeBytes.HasValue &&
+              item.SizeBytes.Value > 0 &&
+              !string.IsNullOrWhiteSpace(item.FileName) &&
+              !string.IsNullOrWhiteSpace(Path.GetExtension(item.FileName))) ||
+             (!item.CanDownload &&
+              string.Equals(item.PermissionNote, "التنزيل غير مفعّل من الخادم", StringComparison.Ordinal))))
+        {
+            return item;
+        }
+
+        EnsureAuthenticated(profile, unprotectedSecret);
+        var baseUri = NormalizeBaseUri(profile.BaseUrl);
+
+        // 1. Official single-item lookup: /emby/Users/{userId}/Items/{itemId}
+        var singleEndpoint = $"Users/{Uri.EscapeDataString(profile.UserId)}/Items/{Uri.EscapeDataString(item.Id)}" +
+                             $"?Fields={Uri.EscapeDataString(StandardItemFields)}";
+
+        try
+        {
+            using var resp = await SendEmbyGetWithRouteFallbackAsync(baseUri, singleEndpoint, profile, unprotectedSecret, cancellationToken);
+            if (resp.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
+            {
+                throw new UnauthorizedAccessException("انتهت جلسة الدخول أو ليست لديك صلاحية للوصول إلى هذا العنصر في Emby.");
+            }
+
+            if (resp.IsSuccessStatusCode)
+            {
+                var dto = await resp.Content.ReadFromJsonAsync<EmbyItemDto>(JsonOptions, cancellationToken);
+                if (dto is not null && string.Equals(dto.Id, item.Id, StringComparison.OrdinalIgnoreCase))
+                {
+                    return MapItem(dto, profile.Id, item.RelativeFolderPath, isRootLibrary: false);
+                }
+            }
+        }
+        catch (UnauthorizedAccessException)
+        {
+            throw;
+        }
+        catch
+        {
+            // Fall through to ?Ids= batch endpoint
+        }
+
+        // 2. Alternate Emby query: /emby/Users/{userId}/Items?Ids={itemId}&Fields=...
+        var queryEndpoint = $"Users/{Uri.EscapeDataString(profile.UserId)}/Items" +
+                            $"?Ids={Uri.EscapeDataString(item.Id)}" +
+                            $"&Fields={Uri.EscapeDataString(StandardItemFields)}";
+
+        try
+        {
+            using var queryResp = await SendEmbyGetWithRouteFallbackAsync(baseUri, queryEndpoint, profile, unprotectedSecret, cancellationToken);
+            if (queryResp.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
+            {
+                throw new UnauthorizedAccessException("انتهت جلسة الدخول أو ليست لديك صلاحية للوصول إلى هذا العنصر في Emby.");
+            }
+
+            if (queryResp.IsSuccessStatusCode)
+            {
+                var list = await queryResp.Content.ReadFromJsonAsync<EmbyItemsResult>(JsonOptions, cancellationToken);
+                var dto = list?.Items?.FirstOrDefault(d => string.Equals(d.Id, item.Id, StringComparison.OrdinalIgnoreCase));
+                if (dto is not null && !string.IsNullOrWhiteSpace(dto.Id))
+                {
+                    return MapItem(dto, profile.Id, item.RelativeFolderPath, isRootLibrary: false);
+                }
+            }
+        }
+        catch (UnauthorizedAccessException)
+        {
+            throw;
+        }
+        catch
+        {
+            // Keep original item if metadata endpoint isn't available on mock/legacy servers
+        }
+
+        return item;
+    }
+
+    public async Task<DownloadRequestSpec> ResolveDownloadRequestAsync(
         EstirahaProfile profile,
         string? unprotectedSecret,
         MediaItem item,
@@ -386,36 +468,135 @@ public sealed class EmbyConnector : IEstirahaConnector
     {
         EnsureAuthenticated(profile, unprotectedSecret);
 
-        if (item.IsContainer)
+        // Always hydrate WebView-selected items lacking MediaSourceId/SizeBytes before requesting download
+        var effectiveItem = await RefreshItemMetadataAsync(profile, unprotectedSecret, item, cancellationToken) ?? item;
+
+        if (effectiveItem.IsContainer)
             throw new InvalidOperationException("لا يمكن تنزيل المجلد كملف واحد مباشرة؛ اختر الحلقات أو الملفات داخله.");
 
-        if (!item.CanDownload)
+        if (!effectiveItem.CanDownload)
         {
             throw new UnauthorizedAccessException(
                 "خادم Emby لا يمنح صلاحية التنزيل (CanDownload=false) لحسابك على هذا العنصر.");
         }
 
         var baseUri = NormalizeBaseUri(profile.BaseUrl);
-        var downloadUri = new Uri(baseUri, $"Items/{Uri.EscapeDataString(item.Id)}/Download");
+        var cleanToken = unprotectedSecret!.Trim();
+        var escapedId = Uri.EscapeDataString(effectiveItem.Id.Trim());
+        var escapedToken = Uri.EscapeDataString(cleanToken);
+        var hasMediaSourceId = !string.IsNullOrWhiteSpace(effectiveItem.MediaSourceId);
+        var escapedMsId = hasMediaSourceId ? Uri.EscapeDataString(effectiveItem.MediaSourceId.Trim()) : string.Empty;
 
-        var suggestedName = !string.IsNullOrWhiteSpace(item.FileName)
-            ? item.FileName
-            : BuildFallbackFileName(item);
+        // Build ordered, authorized Emby download URLs:
+        // 1) Official Emby Web download URL: /emby/Items/{id}/Download?api_key={token}
+        // 2) With explicit mediaSourceId (required on multi-version / Emby 4.8+ builds)
+        // 3) Root-level /Items/{id}/Download?api_key={token} (for servers without /emby prefix)
+        // 4) Authorized original file endpoint: /emby/Items/{id}/File?api_key={token}
+        // 5) Authorized static original stream for video items (only if CanDownload == true)
+        var candidates = new List<string>();
+        void AddUnique(string candidateUrl)
+        {
+            if (!candidates.Contains(candidateUrl, StringComparer.OrdinalIgnoreCase))
+                candidates.Add(candidateUrl);
+        }
+
+        if (hasMediaSourceId)
+        {
+            AddUnique(new Uri(baseUri, $"emby/Items/{escapedId}/Download?mediaSourceId={escapedMsId}&api_key={escapedToken}").ToString());
+        }
+        AddUnique(new Uri(baseUri, $"emby/Items/{escapedId}/Download?api_key={escapedToken}").ToString());
+        if (hasMediaSourceId)
+        {
+            AddUnique(new Uri(baseUri, $"Items/{escapedId}/Download?mediaSourceId={escapedMsId}&api_key={escapedToken}").ToString());
+        }
+        AddUnique(new Uri(baseUri, $"Items/{escapedId}/Download?api_key={escapedToken}").ToString());
+        AddUnique(new Uri(baseUri, $"emby/Items/{escapedId}/File?api_key={escapedToken}").ToString());
+        AddUnique(new Uri(baseUri, $"Items/{escapedId}/File?api_key={escapedToken}").ToString());
+
+        if (effectiveItem.ItemType is MediaItemType.Movie or MediaItemType.Episode or MediaItemType.VideoFile)
+        {
+            var streamQuery = hasMediaSourceId
+                ? $"static=true&MediaSourceId={escapedMsId}&api_key={escapedToken}"
+                : $"static=true&api_key={escapedToken}";
+            AddUnique(new Uri(baseUri, $"emby/Videos/{escapedId}/stream?{streamQuery}").ToString());
+        }
+
+        var suggestedName = !string.IsNullOrWhiteSpace(effectiveItem.FileName)
+            ? effectiveItem.FileName
+            : BuildFallbackFileName(effectiveItem);
 
         var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
         {
-            ["X-Emby-Token"] = unprotectedSecret!,
-            ["X-Emby-Authorization"] = BuildEmbyAuthorizationHeader(profile.DeviceId, profile.UserId, unprotectedSecret)
+            ["X-Emby-Token"] = cleanToken,
+            ["X-Emby-Authorization"] = BuildEmbyAuthorizationHeader(profile.DeviceId, profile.UserId, cleanToken)
         };
 
-        return Task.FromResult(new DownloadRequestSpec
+        return new DownloadRequestSpec
         {
-            Url = downloadUri.ToString(),
+            Url = candidates[0],
+            FallbackUrls = candidates.Skip(1).ToList(),
             SuggestedFileName = PathSanitizer.SanitizeFileName(suggestedName),
-            RelativeSubfolder = item.RelativeFolderPath,
-            ExpectedSizeBytes = item.SizeBytes,
+            RelativeSubfolder = effectiveItem.RelativeFolderPath,
+            ExpectedSizeBytes = effectiveItem.SizeBytes,
             Headers = headers
-        });
+        };
+    }
+
+    private async Task<HttpResponseMessage> SendEmbyGetWithRouteFallbackAsync(
+        Uri baseUri,
+        string relativeEndpoint,
+        EstirahaProfile profile,
+        string? token,
+        CancellationToken ct)
+    {
+        var primaryUri = new Uri(baseUri, "emby/" + relativeEndpoint.TrimStart('/'));
+        var primaryReq = new HttpRequestMessage(HttpMethod.Get, primaryUri);
+        ApplyHeaders(primaryReq, profile, token);
+
+        var resp = await _httpClient.SendAsync(primaryReq, ct);
+        primaryReq.Dispose();
+
+        if (resp.StatusCode is HttpStatusCode.NotFound or HttpStatusCode.MethodNotAllowed)
+        {
+            resp.Dispose();
+            var fallbackUri = new Uri(baseUri, relativeEndpoint.TrimStart('/'));
+            using var fallbackReq = new HttpRequestMessage(HttpMethod.Get, fallbackUri);
+            ApplyHeaders(fallbackReq, profile, token);
+            return await _httpClient.SendAsync(fallbackReq, ct);
+        }
+
+        return resp;
+    }
+
+    private async Task<HttpResponseMessage> SendEmbyPostWithRouteFallbackAsync(
+        Uri baseUri,
+        string relativeEndpoint,
+        string jsonPayload,
+        EstirahaProfile profile,
+        string? token,
+        CancellationToken ct)
+    {
+        var primaryUri = new Uri(baseUri, "emby/" + relativeEndpoint.TrimStart('/'));
+        using var primaryReq = new HttpRequestMessage(HttpMethod.Post, primaryUri)
+        {
+            Content = new StringContent(jsonPayload, Encoding.UTF8, "application/json")
+        };
+        ApplyHeaders(primaryReq, profile, token);
+
+        var resp = await _httpClient.SendAsync(primaryReq, ct);
+        if (resp.StatusCode is HttpStatusCode.NotFound or HttpStatusCode.MethodNotAllowed)
+        {
+            resp.Dispose();
+            var fallbackUri = new Uri(baseUri, relativeEndpoint.TrimStart('/'));
+            using var fallbackReq = new HttpRequestMessage(HttpMethod.Post, fallbackUri)
+            {
+                Content = new StringContent(jsonPayload, Encoding.UTF8, "application/json")
+            };
+            ApplyHeaders(fallbackReq, profile, token);
+            return await _httpClient.SendAsync(fallbackReq, ct);
+        }
+
+        return resp;
     }
 
     private static MediaItem MapItem(EmbyItemDto dto, string profileId, string relativeFolder, bool isRootLibrary)
@@ -437,8 +618,8 @@ public sealed class EmbyConnector : IEstirahaConnector
             ? $"{videoStream.Width}x{videoStream.Height}"
             : string.Empty;
 
-        var canDownload = !isRootLibrary && dto.CanDownload == true;
         var isContainer = itemType is MediaItemType.Library or MediaItemType.Folder or MediaItemType.Series or MediaItemType.Season;
+        var canDownload = !isRootLibrary && !isContainer && dto.CanDownload == true;
 
         var displayName = dto.Name ?? "بدون اسم";
         if (itemType == MediaItemType.Episode && dto.IndexNumber.HasValue)
@@ -463,6 +644,7 @@ public sealed class EmbyConnector : IEstirahaConnector
             ChildCount = dto.RecursiveItemCount ?? dto.ChildCount,
             SeriesName = dto.SeriesName ?? string.Empty,
             Container = container,
+            MediaSourceId = primarySource?.Id ?? string.Empty,
             Resolution = resolution,
             Duration = dto.RunTimeTicks.HasValue && dto.RunTimeTicks.Value > 0
                 ? TimeSpan.FromTicks(dto.RunTimeTicks.Value)
@@ -483,12 +665,13 @@ public sealed class EmbyConnector : IEstirahaConnector
         return embyType?.ToLowerInvariant() switch
         {
             "collectionfolder" or "userview" => MediaItemType.Library,
-            "folder" or "boxset" => MediaItemType.Folder,
+            "folder" or "boxset" or "playlist" => MediaItemType.Folder,
             "movie" => MediaItemType.Movie,
             "series" => MediaItemType.Series,
             "season" => MediaItemType.Season,
             "episode" => MediaItemType.Episode,
             "video" or "musicvideo" => MediaItemType.VideoFile,
+            "subtitle" => MediaItemType.Subtitle,
             _ => isFolder == true ? MediaItemType.Folder : MediaItemType.OtherFile
         };
     }
@@ -538,7 +721,7 @@ public sealed class EmbyConnector : IEstirahaConnector
     {
         if (string.IsNullOrWhiteSpace(unprotectedSecret) || string.IsNullOrWhiteSpace(profile.UserId))
         {
-            throw new UnauthorizedAccessException("يرجى تسجيل الدخول إلى خادم Emby أولاً من إعدادات الاستراحة.");
+            throw new UnauthorizedAccessException("يرجى تسجيل الدخول إلى خادم Emby أولاً داخل المتصفح المدمج أو من إعدادات الاستراحة.");
         }
     }
 
@@ -552,11 +735,15 @@ public sealed class EmbyConnector : IEstirahaConnector
 
         if (!string.IsNullOrWhiteSpace(token))
         {
-            request.Headers.TryAddWithoutValidation("X-Emby-Token", token);
+            request.Headers.TryAddWithoutValidation("X-Emby-Token", token.Trim());
         }
     }
 
-    private static Uri NormalizeBaseUri(string rawUrl)
+    /// <summary>
+    /// Normalizes the Emby server root URL, cleanly stripping /web/... or /emby/... suffixes,
+    /// query parameters, and hash fragments so API and download URLs are always well-formed.
+    /// </summary>
+    public static Uri NormalizeBaseUri(string rawUrl)
     {
         if (string.IsNullOrWhiteSpace(rawUrl))
             throw new ArgumentException("عنوان الخادم مطلوب.");
@@ -568,28 +755,65 @@ public sealed class EmbyConnector : IEstirahaConnector
             trimmed = "http://" + trimmed;
         }
 
-        if (!trimmed.EndsWith('/'))
-            trimmed += "/";
+        var parsed = new Uri(trimmed, UriKind.Absolute);
+        var path = parsed.AbsolutePath;
 
-        return new Uri(trimmed, UriKind.Absolute);
+        var webIdx = path.IndexOf("/web", StringComparison.OrdinalIgnoreCase);
+        if (webIdx >= 0)
+            path = path[..webIdx];
+
+        var embyIdx = path.IndexOf("/emby", StringComparison.OrdinalIgnoreCase);
+        if (embyIdx >= 0)
+            path = path[..embyIdx];
+
+        if (!path.EndsWith('/'))
+            path += "/";
+
+        var builder = new UriBuilder(parsed.Scheme, parsed.Host, parsed.Port, path);
+        return builder.Uri;
     }
 
-    private static string EscapeHeaderValue(string input) =>
-        input.Replace("\\", string.Empty).Replace("\"", string.Empty).Trim();
+    private static string EscapeHeaderValue(string input)
+    {
+        var sb = new StringBuilder(input.Length);
+        foreach (var ch in input.Trim())
+        {
+            if (ch >= 0x20 && ch <= 0x7E && ch != '\\' && ch != '"')
+                sb.Append(ch);
+        }
+        return sb.ToString();
+    }
+
+    private static async Task<string> ReadSafeErrorSnippetAsync(HttpResponseMessage response, CancellationToken ct)
+    {
+        try
+        {
+            var raw = (await response.Content.ReadAsStringAsync(ct)).Trim();
+            raw = raw.Replace('\r', ' ').Replace('\n', ' ');
+            return raw.Length > 200 ? raw[..200] + "..." : raw;
+        }
+        catch
+        {
+            return string.Empty;
+        }
+    }
 
     private static async Task EnsureSuccessOrThrowArabicAsync(HttpResponseMessage response, CancellationToken ct)
     {
         if (response.IsSuccessStatusCode)
             return;
 
+        var snippet = await ReadSafeErrorSnippetAsync(response, ct);
         if (response.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
         {
-            throw new UnauthorizedAccessException("انتهت جلسة الدخول أو ليست لديك صلاحية للوصول إلى هذا القسم في Emby.");
+            var detail = string.IsNullOrWhiteSpace(snippet) ? string.Empty : $" ({snippet})";
+            throw new UnauthorizedAccessException(
+                $"انتهت جلسة الدخول أو ليست لديك صلاحية للوصول إلى هذا القسم في Emby (HTTP {(int)response.StatusCode}){detail}.");
         }
 
-        var bodySnippet = await response.Content.ReadAsStringAsync(ct);
-        if (bodySnippet.Length > 150) bodySnippet = bodySnippet[..150];
-        throw new HttpRequestException($"خطأ من خادم Emby (HTTP {(int)response.StatusCode}): {bodySnippet}");
+        throw new HttpRequestException(
+            $"خطأ من خادم Emby (HTTP {(int)response.StatusCode} {response.ReasonPhrase})" +
+            (string.IsNullOrWhiteSpace(snippet) ? string.Empty : $": {snippet}"));
     }
 
     // Internal DTOs matching official Emby REST responses
@@ -647,6 +871,7 @@ public sealed class EmbyConnector : IEstirahaConnector
 
     private sealed class EmbyMediaSourceDto
     {
+        public string? Id { get; set; }
         public string? Path { get; set; }
         public string? Container { get; set; }
         public long? Size { get; set; }

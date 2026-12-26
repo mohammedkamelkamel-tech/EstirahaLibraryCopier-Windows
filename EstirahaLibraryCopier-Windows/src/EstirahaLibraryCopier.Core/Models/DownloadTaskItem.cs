@@ -13,10 +13,21 @@ public enum DownloadStatus
 public sealed class DownloadRequestSpec
 {
     public required string Url { get; init; }
+    public List<string> FallbackUrls { get; init; } = [];
     public required string SuggestedFileName { get; init; }
     public string RelativeSubfolder { get; init; } = string.Empty;
     public long? ExpectedSizeBytes { get; init; }
     public Dictionary<string, string> Headers { get; init; } = new(StringComparer.OrdinalIgnoreCase);
+}
+
+public sealed class DownloadLogEntry
+{
+    public DateTimeOffset Timestamp { get; init; } = DateTimeOffset.Now;
+    public string Level { get; init; } = "INFO"; // INFO, WARN, ERROR, SUCCESS
+    public string Source { get; init; } = string.Empty;
+    public string Message { get; init; } = string.Empty;
+
+    public string FormattedLine => $"[{Timestamp:HH:mm:ss}] [{Level}] {(string.IsNullOrWhiteSpace(Source) ? string.Empty : Source + " — ")}{Message}";
 }
 
 public sealed class DownloadTaskRecord
@@ -30,8 +41,10 @@ public sealed class DownloadTaskRecord
     public string DestinationPath { get; set; } = string.Empty;
     public string TempFilePath { get; set; } = string.Empty;
     public string DownloadUrl { get; set; } = string.Empty;
+    public List<string> FallbackUrls { get; set; } = [];
     public Dictionary<string, string> RequestHeaders { get; set; } = new(StringComparer.OrdinalIgnoreCase);
 
+    public long? ExpectedMetadataSizeBytes { get; set; }
     public long? TotalBytes { get; set; }
     public long DownloadedBytes { get; set; }
     public double SpeedBytesPerSecond { get; set; }
@@ -39,6 +52,7 @@ public sealed class DownloadTaskRecord
     public string? ETag { get; set; }
     public DownloadStatus Status { get; set; } = DownloadStatus.Queued;
     public string ErrorMessage { get; set; } = string.Empty;
+    public string DiagnosticDetails { get; set; } = string.Empty;
     public DateTimeOffset CreatedAt { get; set; } = DateTimeOffset.UtcNow;
     public DateTimeOffset? CompletedAt { get; set; }
 

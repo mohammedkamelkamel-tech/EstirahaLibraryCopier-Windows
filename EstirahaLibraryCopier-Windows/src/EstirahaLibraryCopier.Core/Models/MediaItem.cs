@@ -33,6 +33,7 @@ public sealed class MediaItem
     public int? ChildCount { get; set; }
     public string SeriesName { get; set; } = string.Empty;
     public string Container { get; set; } = string.Empty;
+    public string MediaSourceId { get; set; } = string.Empty;
     public string Resolution { get; set; } = string.Empty;
     public TimeSpan? Duration { get; set; }
 

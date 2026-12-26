@@ -105,6 +105,22 @@ public sealed partial class LibraryBatchExpansionService
             var target = selections[i];
             var item = target.Item;
 
+            try
+            {
+                var hydrated = await target.Connector.RefreshItemMetadataAsync(
+                    target.Profile,
+                    target.UnprotectedSecret,
+                    item,
+                    cancellationToken);
+                if (hydrated is not null)
+                    item = hydrated;
+            }
+            catch (Exception ex)
+            {
+                result.SkippedReasons.Add($"{item.Name} ({target.Profile.DisplayName}): {ex.Message}");
+                continue;
+            }
+
             progress?.Report(new BatchExpansionProgress
             {
                 MessageArabic = $"جاري تجهيز ({i + 1} من {selections.Count}) من {target.Profile.DisplayName}: {item.Name}...",
@@ -319,6 +335,7 @@ public sealed partial class LibraryBatchExpansionService
             var mirroredSpec = new DownloadRequestSpec
             {
                 Url = rawSpec.Url,
+                FallbackUrls = rawSpec.FallbackUrls,
                 SuggestedFileName = PathSanitizer.SanitizeFileName(exactOriginalFileName),
                 RelativeSubfolder = mirrorSubfolder,
                 ExpectedSizeBytes = rawSpec.ExpectedSizeBytes ?? item.SizeBytes,
@@ -541,6 +558,7 @@ public sealed partial class LibraryBatchExpansionService
             var structuredSpec = new DownloadRequestSpec
             {
                 Url = rawSpec.Url,
+                FallbackUrls = rawSpec.FallbackUrls,
                 SuggestedFileName = PathSanitizer.SanitizeFileName(formattedFileName),
                 RelativeSubfolder = organizedSubfolder,
                 ExpectedSizeBytes = rawSpec.ExpectedSizeBytes ?? item.SizeBytes,

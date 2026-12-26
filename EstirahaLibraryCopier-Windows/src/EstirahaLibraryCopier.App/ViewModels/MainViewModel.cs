@@ -58,6 +58,8 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     private string _overallFilesSummaryText = "قائمة الانتظار فارغة";
     private string _overallBytesAndSpeedText = "—";
     private bool _hasDownloadTasks;
+    private string _downloadLogText = string.Empty;
+    private int _errorLogCount;
 
     private CancellationTokenSource? _expansionCts;
     private bool _suppressSelectionNotification;
@@ -110,6 +112,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         _downloadManager = new ResumableDownloadManager(_downloadHttpClient, _settings.MaxConcurrentDownloads);
         _downloadManager.TaskUpdated += OnDownloadTaskUpdated;
         _downloadManager.BatchProgressUpdated += OnBatchProgressUpdated;
+        _downloadManager.LogAdded += OnDownloadLogAdded;
 
         ConcurrencyOptions =
         [
@@ -160,6 +163,8 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         ResumeAllDownloadsCommand = new RelayCommand(ResumeAllDownloads);
         CancelAllDownloadsCommand = new RelayCommand(CancelAllDownloads);
         ClearCompletedDownloadsCommand = new RelayCommand(ClearCompletedDownloads);
+        CopyDownloadLogCommand = new RelayCommand(CopyDownloadLog);
+        ClearDownloadLogCommand = new RelayCommand(ClearDownloadLog);
 
         RefreshActiveSessionStatus();
     }
@@ -366,6 +371,16 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         ? $"تنزيل المحدد ({SelectedCount})"
         : "تنزيل المحدد";
 
+    public string DownloadLogText
+    {
+        get => _downloadLogText;
+        private set => SetProperty(ref _downloadLogText, value);
+    }
+
+    public string DiagnosticLogTabHeader => _errorLogCount > 0
+        ? $"سجل التنزيل والأخطاء ({_errorLogCount})"
+        : "سجل التنزيل والأخطاء";
+
     public RelayCommand SwitchToAlHamoorCommand { get; }
     public RelayCommand SwitchToSecondPortalCommand { get; }
     public RelayCommand SelectCurrentFolderCommand { get; }
@@ -385,6 +400,8 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     public RelayCommand ResumeAllDownloadsCommand { get; }
     public RelayCommand CancelAllDownloadsCommand { get; }
     public RelayCommand ClearCompletedDownloadsCommand { get; }
+    public RelayCommand CopyDownloadLogCommand { get; }
+    public RelayCommand ClearDownloadLogCommand { get; }
 
     public IEstirahaConnector GetConnector(EstirahaProfile profile) =>
         profile.Kind == EstirahaKind.EmbyServer ? _embyConnector : _portalConnector;
@@ -413,12 +430,15 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     /// Automatically captures the user's already-logged-in Emby WebView session (UserId + AccessToken)
     /// so the user never needs to sign in twice.
     /// </summary>
-    public void UpdateLiveEmbySession(EstirahaProfile profile, string userId, string accessToken)
+    public void UpdateLiveEmbySession(EstirahaProfile profile, string userId, string accessToken, string? deviceId = null)
     {
         if (string.IsNullOrWhiteSpace(userId) || string.IsNullOrWhiteSpace(accessToken))
             return;
 
         profile.UserId = userId;
+        if (!string.IsNullOrWhiteSpace(deviceId))
+            profile.DeviceId = deviceId;
+
         _liveSecretsByProfile[profile.Id] = accessToken;
 
         if (profile.RememberCredentials)
@@ -428,6 +448,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         }
 
         RefreshActiveSessionStatus();
+        AppendDiagnosticLog("INFO", profile.DisplayName, $"تم ربط جلسة Emby المصرح بها تلقائياً (UserId: {userId}).");
         StatusMessage = $"تم التعرف تلقائياً على جلسة تسجيل الدخول في {profile.DisplayName} — يمكنك التحديد والتنزيل مباشرة.";
     }
 
@@ -788,7 +809,11 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         if (totalSkippedDup > 0)
             summaryParts.Add($"تم منع/تخطي {totalSkippedDup} ملف مكرر أو موجود مسبقاً");
         if (skippedReasons.Count > 0)
+        {
+            foreach (var reason in skippedReasons)
+                AppendDiagnosticLog("WARN", modeTitle, reason);
             summaryParts.Add($"لم يُسمح أو تعذّر جلب {skippedReasons.Count} عنصر ({skippedReasons[0]})");
+        }
 
         StatusMessage = string.Join(" · ", summaryParts) + ".";
     }
@@ -807,6 +832,20 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         if (!string.IsNullOrWhiteSpace(cookieHeader))
         {
             headers["Cookie"] = cookieHeader;
+        }
+
+        if (profile.Kind == EstirahaKind.EmbyServer)
+        {
+            var token = GetProfileSecret(profile);
+            if (!string.IsNullOrWhiteSpace(token))
+            {
+                headers["X-Emby-Token"] = token;
+                headers["X-Emby-Authorization"] = EmbyConnector.BuildEmbyAuthorizationHeader(profile.DeviceId, profile.UserId, token);
+                if (!url.Contains("api_key=", StringComparison.OrdinalIgnoreCase))
+                {
+                    url += (url.Contains('?') ? "&" : "?") + "api_key=" + Uri.EscapeDataString(token);
+                }
+            }
         }
 
         var cleanName = PathSanitizer.SanitizeFileName(suggestedFileName, "download.mp4");
@@ -990,6 +1029,65 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             _downloadManager.Remove(item.Id);
             Downloads.Remove(item);
         }
+    }
+
+    private void CopyDownloadLog()
+    {
+        try
+        {
+            if (!string.IsNullOrWhiteSpace(DownloadLogText))
+            {
+                Clipboard.SetText(DownloadLogText);
+                StatusMessage = "تم نسخ سجل التنزيل والأخطاء إلى الحافظة.";
+            }
+        }
+        catch
+        {
+            // Ignore clipboard lock
+        }
+    }
+
+    private void ClearDownloadLog()
+    {
+        DownloadLogText = string.Empty;
+        _errorLogCount = 0;
+        OnPropertyChanged(nameof(DiagnosticLogTabHeader));
+    }
+
+    private void OnDownloadLogAdded(DownloadLogEntry entry)
+    {
+        _dispatcher.BeginInvoke(() => AppendDiagnosticLogLine(entry.Level, entry.FormattedLine));
+    }
+
+    private void AppendDiagnosticLog(string level, string source, string message)
+    {
+        var entry = new DownloadLogEntry
+        {
+            Timestamp = DateTimeOffset.Now,
+            Level = level,
+            Source = source,
+            Message = message
+        };
+        _dispatcher.BeginInvoke(() => AppendDiagnosticLogLine(entry.Level, entry.FormattedLine));
+    }
+
+    private void AppendDiagnosticLogLine(string level, string formattedLine)
+    {
+        if (string.Equals(level, "ERROR", StringComparison.OrdinalIgnoreCase))
+        {
+            _errorLogCount++;
+            OnPropertyChanged(nameof(DiagnosticLogTabHeader));
+        }
+
+        var lines = string.IsNullOrEmpty(DownloadLogText)
+            ? new List<string>()
+            : DownloadLogText.Split(Environment.NewLine).ToList();
+
+        lines.Add(formattedLine);
+        if (lines.Count > 300)
+            lines = lines.Skip(lines.Count - 300).ToList();
+
+        DownloadLogText = string.Join(Environment.NewLine, lines);
     }
 
     private void OnDownloadTaskUpdated(DownloadTaskRecord record)

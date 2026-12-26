@@ -144,7 +144,8 @@ public partial class MainWindow : Window
                     _viewModel.UpdateLiveEmbySession(
                         profile,
                         msg.EmbySession.UserId,
-                        msg.EmbySession.AccessToken);
+                        msg.EmbySession.AccessToken,
+                        msg.EmbySession.DeviceId);
                 }
                 break;
 

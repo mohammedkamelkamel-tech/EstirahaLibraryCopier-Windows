@@ -47,8 +47,9 @@ public sealed class EmbyConnectorTests
         Assert.Equal("user-42", result.UserId);
         Assert.Equal("session-token-123", result.AccessTokenOrSecret);
         Assert.NotNull(captured);
-        Assert.Equal("http://30.30.30.30:8096/Users/AuthenticateByName", captured!.RequestUri!.ToString());
+        Assert.Equal("http://30.30.30.30:8096/emby/Users/AuthenticateByName", captured!.RequestUri!.ToString());
         Assert.True(captured.Headers.Contains("X-Emby-Authorization"));
+        Assert.StartsWith("MediaBrowser ", captured.Headers.GetValues("X-Emby-Authorization").First());
     }
 
     [Fact]
@@ -69,6 +70,7 @@ public sealed class EmbyConnectorTests
                   "CanDownload": true,
                   "MediaSources": [
                     {
+                      "Id": "ms-ep-1",
                       "Path": "/media/My Show/S01E01.mkv",
                       "Container": "mkv",
                       "Size": 524288000,
@@ -110,13 +112,16 @@ public sealed class EmbyConnectorTests
         var items = await connector.GetChildrenAsync(profile, "token-xyz", season);
         Assert.Equal(2, items.Count);
         Assert.True(items[0].CanDownload);
+        Assert.Equal("ms-ep-1", items[0].MediaSourceId);
         Assert.Equal("1920x1080", items[0].Resolution);
         Assert.Equal("S01E01 - Pilot", items[0].Name);
 
         var spec = await connector.ResolveDownloadRequestAsync(profile, "token-xyz", items[0]);
-        Assert.Equal("http://30.30.30.30:8096/Items/ep-1/Download", spec.Url);
+        Assert.Equal("http://30.30.30.30:8096/emby/Items/ep-1/Download?mediaSourceId=ms-ep-1&api_key=token-xyz", spec.Url);
+        Assert.Contains("http://30.30.30.30:8096/emby/Items/ep-1/Download?api_key=token-xyz", spec.FallbackUrls);
         Assert.Equal("S01E01.mkv", spec.SuggestedFileName);
         Assert.Equal("token-xyz", spec.Headers["X-Emby-Token"]);
+        Assert.StartsWith("MediaBrowser ", spec.Headers["X-Emby-Authorization"]);
 
         // Server disallowed downloading item 2 -> must throw UnauthorizedAccessException
         Assert.False(items[1].CanDownload);

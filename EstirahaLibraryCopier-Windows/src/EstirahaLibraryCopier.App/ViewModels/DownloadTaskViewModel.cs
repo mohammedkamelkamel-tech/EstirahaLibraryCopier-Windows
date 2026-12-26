@@ -12,6 +12,7 @@ public sealed class DownloadTaskViewModel : ObservableObject
     private DownloadStatus _status;
     private bool _supportsResume;
     private string _errorMessage = string.Empty;
+    private string _diagnosticDetails = string.Empty;
     private string _etaText = "—";
 
     public DownloadTaskViewModel(DownloadTaskRecord record)
@@ -79,6 +80,7 @@ public sealed class DownloadTaskViewModel : ObservableObject
             if (SetProperty(ref _status, value))
             {
                 OnPropertyChanged(nameof(StatusArabic));
+                OnPropertyChanged(nameof(StatusToolTip));
                 OnPropertyChanged(nameof(CanPause));
                 OnPropertyChanged(nameof(CanResume));
                 OnPropertyChanged(nameof(CanCancel));
@@ -99,7 +101,24 @@ public sealed class DownloadTaskViewModel : ObservableObject
     public string ErrorMessage
     {
         get => _errorMessage;
-        private set => SetProperty(ref _errorMessage, value);
+        private set
+        {
+            if (SetProperty(ref _errorMessage, value))
+            {
+                OnPropertyChanged(nameof(StatusArabic));
+                OnPropertyChanged(nameof(StatusToolTip));
+            }
+        }
+    }
+
+    public string DiagnosticDetails
+    {
+        get => _diagnosticDetails;
+        private set
+        {
+            if (SetProperty(ref _diagnosticDetails, value))
+                OnPropertyChanged(nameof(StatusToolTip));
+        }
     }
 
     public string EtaText
@@ -125,11 +144,15 @@ public sealed class DownloadTaskViewModel : ObservableObject
         DownloadStatus.Queued => "في الانتظار",
         DownloadStatus.Downloading => "جاري التنزيل",
         DownloadStatus.Paused => "متوقف مؤقتاً",
-        DownloadStatus.Completed => "مكتمل",
+        DownloadStatus.Completed => "مكتمل (تم التحقق)",
         DownloadStatus.Failed => string.IsNullOrWhiteSpace(ErrorMessage) ? "فشل" : $"فشل: {ErrorMessage}",
         DownloadStatus.Cancelled => "ملغى",
         _ => "—"
     };
+
+    public string StatusToolTip => string.IsNullOrWhiteSpace(DiagnosticDetails)
+        ? StatusArabic
+        : $"{StatusArabic}\n{DiagnosticDetails}";
 
     public bool CanPause => Status is DownloadStatus.Downloading or DownloadStatus.Queued;
     public bool CanResume => Status is DownloadStatus.Paused or DownloadStatus.Failed or DownloadStatus.Cancelled;
@@ -143,6 +166,7 @@ public sealed class DownloadTaskViewModel : ObservableObject
         ProgressPercentage = record.ProgressPercentage;
         SupportsResume = record.SupportsResume;
         ErrorMessage = record.ErrorMessage;
+        DiagnosticDetails = record.DiagnosticDetails;
         Status = record.Status;
         EtaText = FormattingHelper.FormatDuration(record.EstimatedTimeRemaining);
     }

@@ -20,6 +20,7 @@ public sealed class WebViewEmbySessionInfo
     public string ServerUrl { get; set; } = string.Empty;
     public string UserId { get; set; } = string.Empty;
     public string AccessToken { get; set; } = string.Empty;
+    public string DeviceId { get; set; } = string.Empty;
 }
 
 public sealed class WebViewBridgeMessage

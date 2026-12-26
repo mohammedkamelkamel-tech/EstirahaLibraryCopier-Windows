@@ -141,9 +141,40 @@ public static class WebViewSelectionBridgeScript
 
   document.addEventListener('click', function () { closePopupMenu(); });
 
+  function getEmbyDeviceId() {
+    try {
+      if (window.ApiClient && typeof window.ApiClient.deviceId === 'function') {
+        const d = window.ApiClient.deviceId();
+        if (d) return String(d);
+      }
+      return localStorage.getItem('_deviceId2') || localStorage.getItem('deviceId') || '';
+    } catch (_) {
+      return '';
+    }
+  }
+
+  function pickMatchingEmbyServer(servers) {
+    if (!Array.isArray(servers)) return null;
+    const valid = servers.filter(s => s && s.AccessToken && s.UserId);
+    if (valid.length === 0) return null;
+
+    const currentOrigin = location.origin.toLowerCase();
+    const matched = valid.find(s => {
+      const addrs = [s.ManualAddress, s.LocalAddress, s.RemoteAddress];
+      return addrs.some(a => {
+        try { return a && new URL(a).origin.toLowerCase() === currentOrigin; } catch (_) { return false; }
+      });
+    });
+    if (matched) return matched;
+
+    valid.sort((a, b) => (Number(b.DateLastAccessed || 0) - Number(a.DateLastAccessed || 0)));
+    return valid[0];
+  }
+
   function extractEmbySession() {
     if (!IS_EMBY) return;
     try {
+      const deviceId = getEmbyDeviceId();
       // 1. Check live Emby ApiClient if exposed on window
       if (window.ApiClient && typeof window.ApiClient.accessToken === 'function') {
         const token = window.ApiClient.accessToken();
@@ -151,7 +182,7 @@ public static class WebViewSelectionBridgeScript
           ? window.ApiClient.getCurrentUserId()
           : '';
         if (token && userId) {
-          const sig = userId + ':' + token.slice(0, 8);
+          const sig = userId + ':' + String(token).slice(0, 8) + ':' + deviceId;
           if (sig !== lastSessionSignature) {
             lastSessionSignature = sig;
             postToHost({
@@ -161,7 +192,8 @@ public static class WebViewSelectionBridgeScript
               embySession: {
                 serverUrl: location.origin,
                 userId: String(userId),
-                accessToken: String(token)
+                accessToken: String(token),
+                deviceId: deviceId
               }
             });
           }
@@ -170,15 +202,20 @@ public static class WebViewSelectionBridgeScript
       }
 
       // 2. Check standard Emby / Jellyfin localStorage credential entries
-      const keys = ['emby_credentials', 'jellyfin_credentials', 'servercredentials3'];
+      const keys = ['servercredentials3', 'emby_credentials', 'jellyfin_credentials'];
+      for (let i = 0; i < localStorage.length; i++) {
+        const k = localStorage.key(i);
+        if (k && /cred/i.test(k) && !keys.includes(k)) keys.push(k);
+      }
+
       for (const k of keys) {
         const raw = localStorage.getItem(k);
         if (!raw) continue;
-        const parsed = JSON.parse(raw);
-        if (!parsed || !Array.isArray(parsed.Servers)) continue;
-        const srv = parsed.Servers.find(s => s && s.AccessToken && s.UserId);
+        let parsed = null;
+        try { parsed = JSON.parse(raw); } catch (_) { continue; }
+        const srv = pickMatchingEmbyServer(parsed && parsed.Servers);
         if (srv) {
-          const sig = srv.UserId + ':' + String(srv.AccessToken).slice(0, 8);
+          const sig = srv.UserId + ':' + String(srv.AccessToken).slice(0, 8) + ':' + deviceId;
           if (sig !== lastSessionSignature) {
             lastSessionSignature = sig;
             postToHost({
@@ -188,7 +225,8 @@ public static class WebViewSelectionBridgeScript
               embySession: {
                 serverUrl: location.origin,
                 userId: String(srv.UserId),
-                accessToken: String(srv.AccessToken)
+                accessToken: String(srv.AccessToken),
+                deviceId: deviceId
               }
             });
           }
@@ -208,10 +246,15 @@ public static class WebViewSelectionBridgeScript
     }
   }
 
+  const EMBY_EXCLUDED_TYPES = new Set([
+    'person', 'genre', 'musicgenre', 'studio', 'tag', 'year', 'user',
+    'device', 'server', 'tvchannel', 'channel', 'program', 'livetv', 'timer'
+  ]);
+
   function detectEmbyItems() {
     const detected = [];
     const seen = new Set();
-    const candidates = document.querySelectorAll('.card[data-id], .listItem[data-id], [data-id][data-type]');
+    const candidates = document.querySelectorAll('.card[data-id], .listItem[data-id]');
 
     candidates.forEach(el => {
       const embyId = (el.getAttribute('data-id') || '').trim();
@@ -221,15 +264,17 @@ public static class WebViewSelectionBridgeScript
       if (rect.width < 20 || rect.height < 20) return;
 
       const embyType = (el.getAttribute('data-type') || '').trim();
+      const lowerType = embyType.toLowerCase();
+      if (lowerType && EMBY_EXCLUDED_TYPES.has(lowerType)) return;
+
       const titleNode = el.querySelector('.cardText-first, .cardText, .listItemBodyText, .itemName, [title]');
       let title = titleNode
         ? (titleNode.textContent || titleNode.getAttribute('title') || '').trim()
         : (el.getAttribute('aria-label') || el.getAttribute('title') || '').trim();
       if (!title) title = embyId;
 
-      const lowerType = embyType.toLowerCase();
       const isFolderAttr = (el.getAttribute('data-isfolder') || '').toLowerCase() === 'true';
-      const isContainer = isFolderAttr || ['series', 'season', 'folder', 'boxset', 'collectionfolder', 'userview'].includes(lowerType);
+      const isContainer = isFolderAttr || ['series', 'season', 'folder', 'boxset', 'playlist', 'collectionfolder', 'userview'].includes(lowerType);
 
       const kind = lowerType || (isContainer ? 'folder' : 'file');
       seen.add(embyId);

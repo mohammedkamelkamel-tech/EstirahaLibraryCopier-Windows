@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Net;
 using System.Net.Http.Headers;
+using System.Text.RegularExpressions;
 using EstirahaLibraryCopier.Core.Models;
 using EstirahaLibraryCopier.Core.Utilities;
 
@@ -10,9 +11,10 @@ namespace EstirahaLibraryCopier.Core.Downloads;
 /// <summary>
 /// Unified FIFO batch download manager supporting sequential or configurable concurrent transfers,
 /// live per-file and overall batch progress, pause/resume/cancel via HTTP Range (206 Partial Content),
-/// duplicate prevention (in-queue & on-disk), ETag validation, and disk space checks.
+/// duplicate prevention (in-queue & on-disk), authorized endpoint fallbacks (never on 401/403),
+/// strict post-download size/integrity verification, and redacted real-time diagnostic logging.
 /// </summary>
-public sealed class ResumableDownloadManager : IDisposable
+public sealed partial class ResumableDownloadManager : IDisposable
 {
     private readonly HttpClient _httpClient;
     private readonly object _schedulerLock = new();
@@ -28,6 +30,7 @@ public sealed class ResumableDownloadManager : IDisposable
 
     public event Action<DownloadTaskRecord>? TaskUpdated;
     public event Action<BatchProgressSnapshot>? BatchProgressUpdated;
+    public event Action<DownloadLogEntry>? LogAdded;
 
     public ResumableDownloadManager(HttpClient httpClient, int maxConcurrentDownloads = 2)
     {
@@ -137,7 +140,7 @@ public sealed class ResumableDownloadManager : IDisposable
         {
             var existingInfo = new FileInfo(destinationPath);
             var expectedSize = spec.ExpectedSizeBytes ?? item.SizeBytes;
-            bool isAlreadyComplete = expectedSize.HasValue
+            bool isAlreadyComplete = expectedSize.HasValue && expectedSize.Value > 0
                 ? existingInfo.Length == expectedSize.Value
                 : existingInfo.Length > 0;
 
@@ -154,10 +157,13 @@ public sealed class ResumableDownloadManager : IDisposable
                     TempFilePath = tempPath,
                     DownloadUrl = spec.Url,
                     TotalBytes = existingInfo.Length,
+                    ExpectedMetadataSizeBytes = expectedSize,
                     DownloadedBytes = existingInfo.Length,
                     Status = DownloadStatus.Completed,
                     CompletedAt = DateTimeOffset.UtcNow
                 };
+
+                EmitLog("INFO", skippedRecord.FileName, $"تخطي الملف الموجود مسبقاً على القرص ({FormattingHelper.FormatBytes(existingInfo.Length)}).");
 
                 return new EnqueueResult
                 {
@@ -168,6 +174,7 @@ public sealed class ResumableDownloadManager : IDisposable
             }
         }
 
+        var metadataSize = spec.ExpectedSizeBytes ?? item.SizeBytes;
         var record = new DownloadTaskRecord
         {
             ProfileId = profile.Id,
@@ -178,8 +185,10 @@ public sealed class ResumableDownloadManager : IDisposable
             DestinationPath = destinationPath,
             TempFilePath = tempPath,
             DownloadUrl = spec.Url,
+            FallbackUrls = [.. spec.FallbackUrls],
             RequestHeaders = new Dictionary<string, string>(spec.Headers, StringComparer.OrdinalIgnoreCase),
-            TotalBytes = spec.ExpectedSizeBytes ?? item.SizeBytes,
+            ExpectedMetadataSizeBytes = metadataSize > 0 ? metadataSize : null,
+            TotalBytes = metadataSize > 0 ? metadataSize : null,
             Status = DownloadStatus.Queued
         };
 
@@ -221,6 +230,7 @@ public sealed class ResumableDownloadManager : IDisposable
             cts.Dispose();
         }
 
+        EmitLog("INFO", record.FileName, $"تم إيقاف التنزيل مؤقتاً عند {FormattingHelper.FormatBytes(record.DownloadedBytes)}.");
         Notify(record);
     }
 
@@ -233,6 +243,7 @@ public sealed class ResumableDownloadManager : IDisposable
             return;
 
         record.ErrorMessage = string.Empty;
+        record.DiagnosticDetails = string.Empty;
         record.Status = DownloadStatus.Queued;
         record.DownloadedBytes = File.Exists(record.TempFilePath)
             ? new FileInfo(record.TempFilePath).Length
@@ -386,6 +397,14 @@ public sealed class ResumableDownloadManager : IDisposable
         }
     }
 
+    public static string RedactSensitiveQueryParams(string url)
+    {
+        if (string.IsNullOrWhiteSpace(url))
+            return string.Empty;
+
+        return SensitiveQueryRegex().Replace(url, "$1***");
+    }
+
     private void DispatchPendingLocked()
     {
         if (_disposed)
@@ -438,118 +457,230 @@ public sealed class ResumableDownloadManager : IDisposable
 
             record.Status = DownloadStatus.Downloading;
             record.ErrorMessage = string.Empty;
+            record.DiagnosticDetails = string.Empty;
             Notify(record);
 
-            using var request = new HttpRequestMessage(HttpMethod.Get, record.DownloadUrl);
-            foreach (var header in record.RequestHeaders)
+            var candidateUrls = new List<string> { record.DownloadUrl };
+            foreach (var fb in record.FallbackUrls)
             {
-                request.Headers.TryAddWithoutValidation(header.Key, header.Value);
+                if (!string.IsNullOrWhiteSpace(fb) &&
+                    !candidateUrls.Contains(fb, StringComparer.OrdinalIgnoreCase))
+                {
+                    candidateUrls.Add(fb);
+                }
             }
 
+            var attemptErrors = new List<string>();
+            HttpResponseMessage? selectedResponse = null;
+            string selectedUrl = record.DownloadUrl;
             bool requestedResume = existingBytes > 0;
-            if (requestedResume)
+
+            for (int attemptIdx = 0; attemptIdx < candidateUrls.Count; attemptIdx++)
             {
-                request.Headers.Range = new RangeHeaderValue(existingBytes, null);
-                if (!string.IsNullOrWhiteSpace(record.ETag))
+                var candidateUrl = candidateUrls[attemptIdx];
+                var redactedUrl = RedactSensitiveQueryParams(candidateUrl);
+
+                EmitLog(
+                    "INFO",
+                    record.FileName,
+                    attemptIdx == 0
+                        ? $"بدء طلب التنزيل من ({record.ProfileName}): {redactedUrl}"
+                        : $"تجربة رابط تنزيل بديل مصرح به ({attemptIdx + 1}/{candidateUrls.Count}): {redactedUrl}");
+
+                using var request = new HttpRequestMessage(HttpMethod.Get, candidateUrl);
+                foreach (var header in record.RequestHeaders)
                 {
-                    request.Headers.TryAddWithoutValidation("If-Range", record.ETag);
+                    request.Headers.TryAddWithoutValidation(header.Key, header.Value);
                 }
-            }
 
-            using var response = await _httpClient.SendAsync(
-                request,
-                HttpCompletionOption.ResponseHeadersRead,
-                cancellationToken);
-
-            if (response.StatusCode == HttpStatusCode.RequestedRangeNotSatisfiable &&
-                record.TotalBytes.HasValue &&
-                existingBytes >= record.TotalBytes.Value)
-            {
-                FinalizeCompletedFile(record);
-                return;
-            }
-
-            if (response.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
-            {
-                throw new UnauthorizedAccessException("الخادم رفض التنزيل (انتهت الجلسة أو ليست لديك صلاحية).");
-            }
-
-            response.EnsureSuccessStatusCode();
-
-            var acceptRanges = response.Headers.AcceptRanges;
-            bool serverAdvertisesRange = acceptRanges.Any(r => string.Equals(r, "bytes", StringComparison.OrdinalIgnoreCase));
-            bool isPartial = response.StatusCode == HttpStatusCode.PartialContent;
-            record.SupportsResume = isPartial || serverAdvertisesRange;
-
-            if (response.Headers.ETag is not null)
-            {
-                record.ETag = response.Headers.ETag.Tag;
-            }
-
-            FileMode fileMode;
-            if (requestedResume && isPartial)
-            {
-                fileMode = FileMode.Append;
-                if (response.Content.Headers.ContentRange?.Length is long fullLen)
+                if (requestedResume)
                 {
-                    record.TotalBytes = fullLen;
-                }
-                else if (response.Content.Headers.ContentLength is long remainingLen)
-                {
-                    record.TotalBytes = existingBytes + remainingLen;
-                }
-            }
-            else
-            {
-                fileMode = FileMode.Create;
-                existingBytes = 0;
-                record.DownloadedBytes = 0;
-                if (response.Content.Headers.ContentLength is long contentLen)
-                {
-                    record.TotalBytes = contentLen;
-                }
-            }
-
-            CheckAvailableDiskSpace(record.DestinationPath, record.TotalBytes, existingBytes);
-
-            await using (var remoteStream = await response.Content.ReadAsStreamAsync(cancellationToken))
-            await using (var fileStream = new FileStream(
-                record.TempFilePath,
-                fileMode,
-                FileAccess.Write,
-                FileShare.Read,
-                bufferSize: 128 * 1024,
-                useAsync: true))
-            {
-                var buffer = new byte[128 * 1024];
-                var sw = Stopwatch.StartNew();
-                long bytesSinceLastTick = 0;
-                long lastNotifyMs = 0;
-
-                while (true)
-                {
-                    int read = await remoteStream.ReadAsync(buffer, cancellationToken);
-                    if (read == 0) break;
-
-                    await fileStream.WriteAsync(buffer.AsMemory(0, read), cancellationToken);
-                    record.DownloadedBytes += read;
-                    bytesSinceLastTick += read;
-
-                    var elapsedMs = sw.ElapsedMilliseconds;
-                    if (elapsedMs - lastNotifyMs >= 250)
+                    request.Headers.Range = new RangeHeaderValue(existingBytes, null);
+                    if (!string.IsNullOrWhiteSpace(record.ETag))
                     {
-                        var deltaSec = Math.Max(0.05, (elapsedMs - lastNotifyMs) / 1000.0);
-                        record.SpeedBytesPerSecond = bytesSinceLastTick / deltaSec;
-                        bytesSinceLastTick = 0;
-                        lastNotifyMs = elapsedMs;
-                        Notify(record);
+                        request.Headers.TryAddWithoutValidation("If-Range", record.ETag);
                     }
                 }
 
-                await fileStream.FlushAsync(cancellationToken);
+                var response = await _httpClient.SendAsync(
+                    request,
+                    HttpCompletionOption.ResponseHeadersRead,
+                    cancellationToken);
+
+                // Range 416 when partial file already equals expected full size
+                if (response.StatusCode == HttpStatusCode.RequestedRangeNotSatisfiable &&
+                    record.TotalBytes.HasValue &&
+                    record.TotalBytes.Value > 0 &&
+                    existingBytes == record.TotalBytes.Value)
+                {
+                    response.Dispose();
+                    FinalizeAndVerifyCompletedFile(record, expectedTransferTotalBytes: record.TotalBytes.Value);
+                    return;
+                }
+
+                if (response.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
+                {
+                    var body = await ReadSafeErrorSnippetAsync(response, cancellationToken);
+                    var statusNum = (int)response.StatusCode;
+                    response.Dispose();
+
+                    var authMsg = $"رفض الخادم التنزيل (HTTP {statusNum} {response.ReasonPhrase})" +
+                                  (string.IsNullOrWhiteSpace(body) ? " — انتهت الجلسة أو ليست لديك صلاحية." : $" — {body}");
+                    record.DiagnosticDetails = $"URL: {redactedUrl} | HTTP {statusNum} | {body}";
+                    EmitLog("ERROR", record.FileName, $"{authMsg} | الرابط: {redactedUrl}");
+                    throw new UnauthorizedAccessException(authMsg);
+                }
+
+                if (response.IsSuccessStatusCode)
+                {
+                    // Guard against servers returning an HTML/JSON error page with HTTP 200 for binary media downloads
+                    var mediaType = response.Content.Headers.ContentType?.MediaType ?? string.Empty;
+                    if (IsUnexpectedErrorPayloadContentType(mediaType, record.FileName))
+                    {
+                        var body = await ReadSafeErrorSnippetAsync(response, cancellationToken);
+                        response.Dispose();
+
+                        var msg = $"أرجع الخادم صفحة غير صالحة للتنزيل ({mediaType}) بدلاً من الملف: {body}";
+                        attemptErrors.Add($"[{redactedUrl}] {msg}");
+                        EmitLog("WARN", record.FileName, msg);
+
+                        if (attemptIdx + 1 < candidateUrls.Count)
+                            continue;
+
+                        record.DiagnosticDetails = string.Join(" || ", attemptErrors);
+                        throw new InvalidOperationException(msg);
+                    }
+
+                    selectedResponse = response;
+                    selectedUrl = candidateUrl;
+                    if (!string.Equals(record.DownloadUrl, selectedUrl, StringComparison.OrdinalIgnoreCase))
+                    {
+                        record.DownloadUrl = selectedUrl;
+                    }
+                    break;
+                }
+
+                // Non-2xx error: capture REAL HTTP status code + server body message!
+                var errStatusNum = (int)response.StatusCode;
+                var errReason = response.ReasonPhrase ?? response.StatusCode.ToString();
+                var errBody = await ReadSafeErrorSnippetAsync(response, cancellationToken);
+                var statusCode = response.StatusCode;
+                response.Dispose();
+
+                var detailLine = $"HTTP {errStatusNum} ({errReason})" +
+                                 (string.IsNullOrWhiteSpace(errBody) ? string.Empty : $": {errBody}");
+                attemptErrors.Add($"[{redactedUrl}] {detailLine}");
+                EmitLog("WARN", record.FileName, $"فشل الطلب ({detailLine}) على {redactedUrl}");
+
+                // Only try alternate authorized endpoint candidates on 400 / 404 / 405
+                bool canTryFallback = statusCode is HttpStatusCode.BadRequest
+                    or HttpStatusCode.NotFound
+                    or HttpStatusCode.MethodNotAllowed;
+
+                if (!canTryFallback || attemptIdx + 1 >= candidateUrls.Count)
+                {
+                    record.DiagnosticDetails = string.Join(" || ", attemptErrors);
+                    throw new HttpRequestException(detailLine);
+                }
             }
 
-            FinalizeCompletedFile(record);
+            if (selectedResponse is null)
+            {
+                record.DiagnosticDetails = string.Join(" || ", attemptErrors);
+                throw new HttpRequestException(
+                    attemptErrors.LastOrDefault() ?? "تعذّر الحصول على استجابة صالحة من الخادم.");
+            }
+
+            using (selectedResponse)
+            {
+                var acceptRanges = selectedResponse.Headers.AcceptRanges;
+                bool serverAdvertisesRange = acceptRanges.Any(r => string.Equals(r, "bytes", StringComparison.OrdinalIgnoreCase));
+                bool isPartial = selectedResponse.StatusCode == HttpStatusCode.PartialContent;
+                record.SupportsResume = isPartial || serverAdvertisesRange;
+
+                if (selectedResponse.Headers.ETag is not null)
+                {
+                    record.ETag = selectedResponse.Headers.ETag.Tag;
+                }
+
+                FileMode fileMode;
+                long? authoritativeTransferTotalBytes = null;
+
+                if (requestedResume && isPartial)
+                {
+                    fileMode = FileMode.Append;
+                    if (selectedResponse.Content.Headers.ContentRange?.Length is long fullLen && fullLen > 0)
+                    {
+                        record.TotalBytes = fullLen;
+                        authoritativeTransferTotalBytes = fullLen;
+                    }
+                    else if (selectedResponse.Content.Headers.ContentLength is long remainingLen && remainingLen > 0)
+                    {
+                        record.TotalBytes = existingBytes + remainingLen;
+                        authoritativeTransferTotalBytes = existingBytes + remainingLen;
+                    }
+                }
+                else
+                {
+                    fileMode = FileMode.Create;
+                    existingBytes = 0;
+                    record.DownloadedBytes = 0;
+                    if (selectedResponse.Content.Headers.ContentLength is long contentLen)
+                    {
+                        if (contentLen == 0)
+                        {
+                            var emptyMsg = "أرجع الخادم ملفاً فارغاً بحجم 0 بايت (Content-Length: 0).";
+                            record.DiagnosticDetails = $"URL: {RedactSensitiveQueryParams(selectedUrl)} | {emptyMsg}";
+                            EmitLog("ERROR", record.FileName, emptyMsg);
+                            throw new IOException(emptyMsg);
+                        }
+
+                        record.TotalBytes = contentLen;
+                        authoritativeTransferTotalBytes = contentLen;
+                    }
+                }
+
+                CheckAvailableDiskSpace(record.DestinationPath, record.TotalBytes, existingBytes);
+
+                await using (var remoteStream = await selectedResponse.Content.ReadAsStreamAsync(cancellationToken))
+                await using (var fileStream = new FileStream(
+                    record.TempFilePath,
+                    fileMode,
+                    FileAccess.Write,
+                    FileShare.Read,
+                    bufferSize: 128 * 1024,
+                    useAsync: true))
+                {
+                    var buffer = new byte[128 * 1024];
+                    var sw = Stopwatch.StartNew();
+                    long bytesSinceLastTick = 0;
+                    long lastNotifyMs = 0;
+
+                    while (true)
+                    {
+                        int read = await remoteStream.ReadAsync(buffer, cancellationToken);
+                        if (read == 0) break;
+
+                        await fileStream.WriteAsync(buffer.AsMemory(0, read), cancellationToken);
+                        record.DownloadedBytes += read;
+                        bytesSinceLastTick += read;
+
+                        var elapsedMs = sw.ElapsedMilliseconds;
+                        if (elapsedMs - lastNotifyMs >= 250)
+                        {
+                            var deltaSec = Math.Max(0.05, (elapsedMs - lastNotifyMs) / 1000.0);
+                            record.SpeedBytesPerSecond = bytesSinceLastTick / deltaSec;
+                            bytesSinceLastTick = 0;
+                            lastNotifyMs = elapsedMs;
+                            Notify(record);
+                        }
+                    }
+
+                    await fileStream.FlushAsync(cancellationToken);
+                }
+
+                FinalizeAndVerifyCompletedFile(record, authoritativeTransferTotalBytes);
+            }
         }
         catch (OperationCanceledException)
         {
@@ -565,6 +696,11 @@ public sealed class ResumableDownloadManager : IDisposable
             record.SpeedBytesPerSecond = 0;
             record.Status = DownloadStatus.Failed;
             record.ErrorMessage = ex.Message;
+            if (string.IsNullOrWhiteSpace(record.DiagnosticDetails))
+            {
+                record.DiagnosticDetails = $"URL: {RedactSensitiveQueryParams(record.DownloadUrl)} | {ex.GetType().Name}: {ex.Message}";
+            }
+            EmitLog("ERROR", record.FileName, $"{ex.Message} ({record.DiagnosticDetails})");
             Notify(record);
         }
         finally
@@ -582,24 +718,98 @@ public sealed class ResumableDownloadManager : IDisposable
         }
     }
 
-    private void FinalizeCompletedFile(DownloadTaskRecord record)
+    /// <summary>
+    /// Strictly verifies that the downloaded file is non-empty and matches the expected size
+    /// before moving it from .part to its final path and marking the task Completed.
+    /// </summary>
+    private void FinalizeAndVerifyCompletedFile(DownloadTaskRecord record, long? expectedTransferTotalBytes)
     {
-        if (File.Exists(record.TempFilePath))
+        if (!File.Exists(record.TempFilePath))
         {
-            File.Move(record.TempFilePath, record.DestinationPath, overwrite: true);
+            throw new IOException("لم يتم إنشاء الملف المؤقت أثناء التنزيل — تم إلغاء إكمال المهمة.");
         }
 
-        if (File.Exists(record.DestinationPath))
+        var actualSize = new FileInfo(record.TempFilePath).Length;
+        record.DownloadedBytes = actualSize;
+
+        // 1. Never accept a 0-byte download as Completed!
+        if (actualSize <= 0)
         {
-            var finalSize = new FileInfo(record.DestinationPath).Length;
-            record.DownloadedBytes = finalSize;
-            record.TotalBytes = finalSize;
+            TryDeleteFile(record.TempFilePath);
+            throw new IOException("فشل التحقق من الملف: الحجم المنزّل 0 بايت ولا يمكن اعتبار المهمة مكتملة.");
         }
 
+        // 2. Verify authoritative Content-Length / Content-Range size
+        if (expectedTransferTotalBytes.HasValue && expectedTransferTotalBytes.Value > 0 &&
+            actualSize != expectedTransferTotalBytes.Value)
+        {
+            throw new IOException(
+                $"التنزيل غير مكتمل: تم استلام {FormattingHelper.FormatBytes(actualSize)} " +
+                $"من أصل {FormattingHelper.FormatBytes(expectedTransferTotalBytes.Value)} (اضغط استكمال للمتابعة).");
+        }
+
+        // 3. If server did not send Content-Length, verify against known Emby/portal metadata size
+        if (!expectedTransferTotalBytes.HasValue &&
+            record.ExpectedMetadataSizeBytes.HasValue &&
+            record.ExpectedMetadataSizeBytes.Value > 0 &&
+            actualSize < record.ExpectedMetadataSizeBytes.Value)
+        {
+            throw new IOException(
+                $"التنزيل غير مكتمل مقارنة بحجم الملف الأصلي: تم استلام {FormattingHelper.FormatBytes(actualSize)} " +
+                $"من أصل {FormattingHelper.FormatBytes(record.ExpectedMetadataSizeBytes.Value)}.");
+        }
+
+        File.Move(record.TempFilePath, record.DestinationPath, overwrite: true);
+
+        var verifiedFinalSize = new FileInfo(record.DestinationPath).Length;
+        if (verifiedFinalSize != actualSize || verifiedFinalSize <= 0)
+        {
+            throw new IOException("فشل التحقق النهائي من حجم الملف بعد الحفظ على القرص.");
+        }
+
+        record.DownloadedBytes = verifiedFinalSize;
+        record.TotalBytes = verifiedFinalSize;
         record.SpeedBytesPerSecond = 0;
         record.Status = DownloadStatus.Completed;
         record.CompletedAt = DateTimeOffset.UtcNow;
+        record.DiagnosticDetails = $"مكتمل وتم التحقق من الحجم ({verifiedFinalSize:N0} بايت)";
+
+        EmitLog("SUCCESS", record.FileName, $"اكتمل التنزيل وتم التحقق من الحجم بنجاح ({FormattingHelper.FormatBytes(verifiedFinalSize)}).");
         Notify(record);
+    }
+
+    private static bool IsUnexpectedErrorPayloadContentType(string mediaType, string fileName)
+    {
+        if (string.IsNullOrWhiteSpace(mediaType))
+            return false;
+
+        var ext = Path.GetExtension(fileName).ToLowerInvariant();
+        if (ext is ".html" or ".htm" or ".json" or ".xml")
+            return false;
+
+        return mediaType.Contains("text/html", StringComparison.OrdinalIgnoreCase) ||
+               mediaType.Contains("application/json", StringComparison.OrdinalIgnoreCase) ||
+               mediaType.Contains("application/problem+json", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static async Task<string> ReadSafeErrorSnippetAsync(HttpResponseMessage response, CancellationToken ct)
+    {
+        try
+        {
+            using var stream = await response.Content.ReadAsStreamAsync(ct);
+            var buf = new byte[1024];
+            var read = await stream.ReadAsync(buf, ct);
+            if (read <= 0) return string.Empty;
+
+            var text = System.Text.Encoding.UTF8.GetString(buf, 0, read);
+            text = HtmlTagRegex().Replace(text, " ");
+            text = WhitespaceRegex().Replace(text, " ").Trim();
+            return text.Length > 260 ? text[..260] + "..." : text;
+        }
+        catch
+        {
+            return string.Empty;
+        }
     }
 
     private static void CheckAvailableDiskSpace(string destinationPath, long? totalBytes, long alreadyDownloaded)
@@ -647,6 +857,17 @@ public sealed class ResumableDownloadManager : IDisposable
         }
     }
 
+    private void EmitLog(string level, string source, string message)
+    {
+        LogAdded?.Invoke(new DownloadLogEntry
+        {
+            Timestamp = DateTimeOffset.Now,
+            Level = level,
+            Source = source,
+            Message = message
+        });
+    }
+
     private void Notify(DownloadTaskRecord record)
     {
         TaskUpdated?.Invoke(record);
@@ -675,4 +896,13 @@ public sealed class ResumableDownloadManager : IDisposable
         }
         _activeTokens.Clear();
     }
+
+    [GeneratedRegex(@"([?&](?:api_key|token|access_token)=)([^&]+)", RegexOptions.IgnoreCase)]
+    private static partial Regex SensitiveQueryRegex();
+
+    [GeneratedRegex(@"<[^>]+>")]
+    private static partial Regex HtmlTagRegex();
+
+    [GeneratedRegex(@"\s+")]
+    private static partial Regex WhitespaceRegex();
 }
